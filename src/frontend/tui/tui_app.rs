@@ -26,6 +26,7 @@ use super::input_area::{AppMode, InputArea};
 use super::session_picker::{SessionPicker, SessionPickerAction};
 use super::status_line::{self, StatusLineInfo, TokenUsage};
 use super::tasks_picker::{TasksPicker, TasksPickerAction};
+use super::terminal_status::{BlockedKind, TerminalStatus, TerminalStatusReporter};
 use crate::agent::Agent;
 use crate::backend::BackendFactory;
 use crate::config::AppConfig;
@@ -93,6 +94,7 @@ pub struct App {
     focus: AppFocus,
     completion_generation: u64,
     completion_worker: Option<CompletionWorker>,
+    terminal_error: Option<String>,
 }
 
 impl App {
@@ -121,6 +123,7 @@ impl App {
         self.pending_g = false;
         self.pending_w = false;
         self.interrupt_requested = false;
+        self.terminal_error = None;
         self.activity_start = match &self.state {
             AppState::Streaming | AppState::RunningBash | AppState::Compacting => {
                 Some(std::time::Instant::now())
@@ -176,7 +179,35 @@ impl App {
 
     pub fn handle_input_key(&mut self, key: KeyEvent) {
         if self.input.input(key) {
+            self.terminal_error = None;
             self.refresh_completion();
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        if matches!(self.state, AppState::Input) {
+            self.input.insert_paste(text);
+            self.refresh_completion();
+            self.terminal_error = None;
+        }
+    }
+
+    pub fn terminal_status(&self) -> TerminalStatus {
+        match &self.state {
+            AppState::Input => match &self.terminal_error {
+                Some(msg) => TerminalStatus::Error {
+                    msg: Some(msg.clone()),
+                },
+                None => TerminalStatus::Idle,
+            },
+            AppState::SessionPicker | AppState::TasksPicker => TerminalStatus::Idle,
+            AppState::Streaming | AppState::Compacting | AppState::RunningBash => {
+                TerminalStatus::Working
+            }
+            AppState::ToolConfirmation { name, .. } => TerminalStatus::Blocked {
+                kind: BlockedKind::Permission,
+                msg: Some(format!("Approve {name}")),
+            },
         }
     }
 
@@ -212,6 +243,7 @@ impl App {
             focus: AppFocus::Input,
             completion_generation: 0,
             completion_worker: None,
+            terminal_error: None,
         }
     }
 
@@ -563,6 +595,7 @@ impl App {
         self.pending_g = false;
         self.pending_w = false;
         self.activity_start = None;
+        self.terminal_error = None;
     }
 }
 
@@ -720,10 +753,11 @@ pub fn handle_agent_event(
         AgentEvent::Error(msg) => {
             app.conversation.push(ConversationEntry::new(
                 ConversationRole::Error,
-                msg,
+                msg.clone(),
                 crate::timestamp::format_now_timestamp(),
             ));
             finish_turn_reset(app);
+            app.terminal_error = Some(msg);
         }
         AgentEvent::Retrying(msg) => {
             app.conversation.push(ConversationEntry::new(
@@ -853,6 +887,18 @@ pub fn handle_agent_event(
     Ok(())
 }
 
+fn finalize_terminal_status<W: io::Write>(
+    reporter: &mut TerminalStatusReporter,
+    writer: &mut W,
+    result: Result<()>,
+) -> Result<()> {
+    let clear_result = reporter.clear(writer);
+    match result {
+        Ok(()) => clear_result.map_err(Into::into),
+        Err(err) => Err(err),
+    }
+}
+
 /// Run the TUI REPL. If `initial_prompt` is provided, it's sent immediately.
 pub async fn run(
     agent: Arc<Agent>,
@@ -866,9 +912,11 @@ pub async fn run(
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+    let mut reporter = TerminalStatusReporter::from_env();
 
     let result = run_app(
         &mut terminal,
+        &mut reporter,
         agent,
         initial_prompt,
         logger,
@@ -877,6 +925,7 @@ pub async fn run(
     )
     .await;
 
+    let result = finalize_terminal_status(&mut reporter, terminal.backend_mut(), result);
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -890,6 +939,7 @@ pub async fn run(
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    reporter: &mut TerminalStatusReporter,
     agent: Arc<Agent>,
     initial_prompt: Option<String>,
     mut logger: Option<Logger>,
@@ -936,6 +986,7 @@ async fn run_app(
 
     loop {
         app.viewport_height = terminal.size()?.height.saturating_sub(5);
+        reporter.report(&app.terminal_status(), terminal.backend_mut())?;
         terminal.draw(|frame| render_app(&mut app, frame))?;
         tokio::select! {
             Some(agent_event) = event_rx.recv() => {
@@ -974,6 +1025,9 @@ async fn run_app(
                     app.set_state(AppState::Input);
                     app.scroll_offset = 0;
                     app.compaction_task = None;
+                    if *is_error {
+                        app.terminal_error = Some(summary.clone());
+                    }
                 } else if let AgentEvent::AutoCompactTriggered { current_tokens, threshold } = &agent_event {
                     app.conversation.push(ConversationEntry::new(
                         ConversationRole::Info,
@@ -1011,10 +1065,7 @@ async fn run_app(
             }
             Some(Ok(terminal_event)) = terminal_events.next() => {
                 if let Event::Paste(text) = &terminal_event {
-                    if matches!(app.state, AppState::Input) {
-                        app.input.insert_paste(text);
-                        app.refresh_completion();
-                    }
+                    app.handle_paste(text);
                 } else if let Event::Key(key) = terminal_event {
                     match app.application_command(&key) {
                         KeyDisposition::Quit => break,

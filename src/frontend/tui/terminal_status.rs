@@ -1,3 +1,132 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use std::io;
+
+const APP_NAME: &str = "illustrious-manager";
+const MAX_MSG_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedKind {
+    Permission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Idle,
+    Working,
+    Blocked {
+        kind: BlockedKind,
+        msg: Option<String>,
+    },
+    Error {
+        msg: Option<String>,
+    },
+}
+
+pub fn sanitize_msg(raw: &str) -> Option<String> {
+    let mapped: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > MAX_MSG_BYTES {
+        let mut end = MAX_MSG_BYTES;
+        while !collapsed.is_char_boundary(end) {
+            end -= 1;
+        }
+        collapsed.truncate(end);
+        let trimmed_len = collapsed.trim_end().len();
+        collapsed.truncate(trimmed_len);
+    }
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn encode_msg_field(msg: Option<&str>) -> String {
+    match msg.and_then(sanitize_msg) {
+        Some(clean) => format!(":msg={}", STANDARD.encode(clean.as_bytes())),
+        None => String::new(),
+    }
+}
+
+pub fn encode_status(status: &TerminalStatus) -> String {
+    match status {
+        TerminalStatus::Idle => format!("\x1b]7501;state=idle:app={APP_NAME}\x1b\\"),
+        TerminalStatus::Working => format!("\x1b]7501;state=working:app={APP_NAME}\x1b\\"),
+        TerminalStatus::Blocked { kind, msg } => {
+            let kind_str = match kind {
+                BlockedKind::Permission => "permission",
+            };
+            let msg_field = encode_msg_field(msg.as_deref());
+            format!("\x1b]7501;state=blocked:kind={kind_str}:app={APP_NAME}{msg_field}\x1b\\")
+        }
+        TerminalStatus::Error { msg } => {
+            let msg_field = encode_msg_field(msg.as_deref());
+            format!("\x1b]7501;state=error:app={APP_NAME}{msg_field}\x1b\\")
+        }
+    }
+}
+
+pub fn encode_clear() -> String {
+    "\x1b]7501;state=clear\x1b\\".to_string()
+}
+
+pub fn is_supported_term(term: Option<&str>) -> bool {
+    !matches!(term, Some(t) if t.eq_ignore_ascii_case("dumb"))
+}
+
+pub struct TerminalStatusReporter {
+    enabled: bool,
+    last_sent: Option<TerminalStatus>,
+}
+
+impl TerminalStatusReporter {
+    pub fn from_env() -> Self {
+        let term = std::env::var("TERM").ok();
+        Self::with_enabled(is_supported_term(term.as_deref()))
+    }
+
+    pub fn with_enabled(enabled: bool) -> Self {
+        Self {
+            enabled,
+            last_sent: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.last_sent.is_some()
+    }
+
+    pub fn report(
+        &mut self,
+        status: &TerminalStatus,
+        writer: &mut impl io::Write,
+    ) -> io::Result<()> {
+        if !self.enabled || self.last_sent.as_ref() == Some(status) {
+            return Ok(());
+        }
+        let seq = encode_status(status);
+        writer.write_all(seq.as_bytes())?;
+        writer.flush()?;
+        self.last_sent = Some(status.clone());
+        Ok(())
+    }
+
+    pub fn clear(&mut self, writer: &mut impl io::Write) -> io::Result<()> {
+        if !self.enabled || self.last_sent.is_none() {
+            return Ok(());
+        }
+        let seq = encode_clear();
+        writer.write_all(seq.as_bytes())?;
+        writer.flush()?;
+        self.last_sent = None;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
