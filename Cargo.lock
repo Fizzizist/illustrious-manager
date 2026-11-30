@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "illustrious-manager"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "async-trait",
