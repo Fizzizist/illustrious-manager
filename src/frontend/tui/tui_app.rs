@@ -3933,4 +3933,243 @@ mod tests {
         assert_eq!(follow_up.generation, app.completion_generation());
         assert_eq!(follow_up.suggestion, Some("tui/".to_string()));
     }
+
+    #[test]
+    fn terminal_status_maps_all_app_state_variants() {
+        use crate::frontend::tui::terminal_status::{BlockedKind, TerminalStatus};
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::SessionPicker);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::TasksPicker);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::Streaming);
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+
+        app.set_state(AppState::Compacting);
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+
+        app.set_state(AppState::RunningBash);
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+
+        app.set_state(AppState::ToolConfirmation {
+            name: "bash".to_string(),
+            input: serde_json::json!({"command": "ls"}),
+            index: 0,
+        });
+        assert_eq!(
+            app.terminal_status(),
+            TerminalStatus::Blocked {
+                kind: BlockedKind::Permission,
+                msg: Some("Approve bash".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_status_error_set_on_agent_error_and_cleared_on_input_key() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+        app.set_state(AppState::Streaming);
+
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Error("backend failed".to_string()),
+            None,
+        )
+        .expect("error event must succeed");
+        assert_eq!(app.state, AppState::Input);
+        assert_eq!(
+            app.terminal_status(),
+            TerminalStatus::Error {
+                msg: Some("backend failed".to_string()),
+            }
+        );
+
+        app.handle_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn terminal_status_error_cleared_on_paste_in_input_state() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+        app.set_state(AppState::Streaming);
+
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Error("connection reset".to_string()),
+            None,
+        )
+        .expect("error event must succeed");
+        assert_eq!(
+            app.terminal_status(),
+            TerminalStatus::Error {
+                msg: Some("connection reset".to_string()),
+            }
+        );
+
+        app.handle_paste("pasted text");
+        assert_eq!(app.input.text(), "pasted text");
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn terminal_status_error_preserved_while_scrolling_conversation_and_cleared_on_input() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = app_with_content(10);
+        app.set_state(AppState::Streaming);
+
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Error("rate limited".to_string()),
+            None,
+        )
+        .expect("error event must succeed");
+        let expected_error = TerminalStatus::Error {
+            msg: Some("rate limited".to_string()),
+        };
+        assert_eq!(app.terminal_status(), expected_error);
+
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(app.terminal_status(), expected_error);
+
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(app.terminal_status(), expected_error);
+
+        app.handle_input_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn terminal_status_error_cleared_by_set_state_and_reset_for_session_switch() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+
+        handle_agent_event(&mut app, AgentEvent::Error("err 1".to_string()), None)
+            .expect("error event 1");
+        app.set_state(AppState::Streaming);
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+        app.set_state(AppState::Input);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        handle_agent_event(&mut app, AgentEvent::Error("err 2".to_string()), None)
+            .expect("error event 2");
+        app.set_state(AppState::SessionPicker);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+        app.set_state(AppState::Input);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        handle_agent_event(&mut app, AgentEvent::Error("err 3".to_string()), None)
+            .expect("error event 3");
+        app.reset_for_session_switch();
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn terminal_status_stays_working_on_retrying_during_streaming() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+        app.set_state(AppState::Streaming);
+
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Retrying("HTTP 429, retrying...".to_string()),
+            None,
+        )
+        .expect("retrying event must succeed");
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+    }
+
+    #[test]
+    fn terminal_status_transitions_to_idle_on_turn_end_events() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+
+        app.set_state(AppState::Streaming);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::ResponseComplete("done".to_string()),
+            None,
+        )
+        .expect("response complete");
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::Streaming);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Interrupted {
+                partial_text: "partial".to_string(),
+            },
+            None,
+        )
+        .expect("interrupted");
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::RunningBash);
+        handle_agent_event(&mut app, AgentEvent::BashCommandComplete, None)
+            .expect("bash command complete");
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn finalize_terminal_status_clears_reporter_on_ok_and_err_preserving_result() {
+        use crate::frontend::tui::terminal_status::{TerminalStatus, TerminalStatusReporter};
+
+        let mut reporter = TerminalStatusReporter::with_enabled(true);
+        let mut writer = Vec::new();
+        reporter
+            .report(&TerminalStatus::Working, &mut writer)
+            .expect("report working");
+        assert!(reporter.is_active());
+
+        let ok_result = finalize_terminal_status(&mut reporter, &mut writer, Ok(()));
+        assert!(ok_result.is_ok());
+        assert!(!reporter.is_active());
+
+        reporter
+            .report(&TerminalStatus::Working, &mut writer)
+            .expect("report working before error exit");
+        assert!(reporter.is_active());
+
+        let err_result = finalize_terminal_status(
+            &mut reporter,
+            &mut writer,
+            Err(anyhow::anyhow!("run loop failed")),
+        );
+        let err = err_result.expect_err("original error must be preserved");
+        assert!(
+            err.to_string().contains("run loop failed"),
+            "unexpected error message: {err}"
+        );
+        assert!(!reporter.is_active());
+    }
 }
