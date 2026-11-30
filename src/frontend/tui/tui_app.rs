@@ -879,9 +879,11 @@ pub fn handle_agent_event(
         // It must not reach this match arm.
         AgentEvent::CompactionComplete { .. } => {}
         AgentEvent::BashCommandComplete => {
-            app.cancel_token = None;
-            app.set_state(AppState::Input);
-            app.scroll_offset = 0;
+            if matches!(app.state, AppState::RunningBash) {
+                app.cancel_token = None;
+                app.set_state(AppState::Input);
+                app.scroll_offset = 0;
+            }
         }
     }
     Ok(())

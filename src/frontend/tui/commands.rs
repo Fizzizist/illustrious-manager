@@ -459,6 +459,7 @@ impl SlashCommand for BashCommand {
                             "Failed to record /bash result: {e}"
                         )))
                         .await;
+                    guard.disarm();
                     return;
                 }
 
@@ -1532,6 +1533,81 @@ mod tests {
         assert!(
             has_cancelled,
             "history should contain ToolResult with 'cancelled' content and is_error=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_command_persistence_error_preserves_terminal_error_status() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+        use crate::frontend::tui::tui_app::handle_agent_event;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_inner = crate::session::Session::new(None, dir.path().to_path_buf())
+            .await
+            .expect("session");
+        let session = std::sync::Arc::new(tokio::sync::Mutex::new(session_inner));
+        let agent = Arc::new(
+            crate::agent::Agent::new(
+                Box::new(FakeBackend),
+                crate::types::RequestConfig {
+                    model: "test".to_string(),
+                    max_tokens: 1024,
+                    ..Default::default()
+                },
+                Arc::clone(&session),
+            )
+            .await,
+        );
+
+        session
+            .lock()
+            .await
+            .conn
+            .execute("DROP TABLE conversation", ())
+            .await
+            .expect("drop conversation table to induce persistence failure");
+
+        let config = make_config();
+        let tools = Arc::new(crate::tools::ToolRegistry::new());
+        let mut app = App::new(Arc::clone(&tools));
+        let cmd = BashCommand;
+        let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(100);
+        let mut ctx = CommandContext {
+            app: &mut app,
+            agent: Arc::clone(&agent),
+            config: &config,
+            event_tx: &event_tx,
+            backend_factory: make_factory(),
+        };
+
+        let result = cmd.execute("echo hi", &mut ctx).await.expect("execute");
+        assert_eq!(result, DispatchResult::Handled);
+        assert_eq!(ctx.app.state, AppState::RunningBash);
+        assert_eq!(ctx.app.terminal_status(), TerminalStatus::Working);
+
+        drop(ctx);
+        drop(event_tx);
+
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                handle_agent_event(&mut app, event, None).expect("handle_agent_event");
+            }
+        })
+        .await;
+        assert!(
+            drain.is_ok(),
+            "bash task should finish and close event channel"
+        );
+
+        assert_eq!(app.state, AppState::Input);
+        assert!(app.cancel_token.is_none());
+        assert!(
+            matches!(
+                app.terminal_status(),
+                TerminalStatus::Error { msg: Some(ref m) } if m.contains("Failed to record /bash result")
+            ),
+            "terminal status should preserve the persistence error, got: {:?}",
+            app.terminal_status()
         );
     }
 
