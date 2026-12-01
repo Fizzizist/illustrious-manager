@@ -3,8 +3,6 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use std::borrow::Cow;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use the_other_tui_markdown::{Renderer, RendererBuilder, into_text_with_renderer};
 
 use super::markdown_theme::monokai_theme;
@@ -12,18 +10,17 @@ use super::splash;
 use super::syntect_highlight::highlight_code_block;
 use super::table_renderer::render_table;
 
-static TABLE_WIDTH: AtomicUsize = AtomicUsize::new(56);
+// Entries render before any display width is known; the first display
+// re-renders at the caller's width via wrapped_line_count.
+const PROVISIONAL_TABLE_WIDTH: usize = 56;
 
-static RENDERER: LazyLock<Renderer> = LazyLock::new(|| {
+fn markdown_renderer(table_width: usize) -> Renderer {
     RendererBuilder::new()
         .with_theme(monokai_theme())
         .with_code_block(highlight_code_block)
-        .with_table(|header, rows, theme| {
-            let width = TABLE_WIDTH.load(Ordering::Relaxed);
-            render_table(header, rows, theme, width)
-        })
+        .with_table(move |header, rows, theme| render_table(header, rows, theme, table_width))
         .build()
-});
+}
 
 const TOOL_RESULT_TRUNCATE_CHARS: usize = 200;
 
@@ -78,7 +75,14 @@ pub struct ConversationEntry {
 
 impl ConversationEntry {
     pub fn new(role: ConversationRole, content: String, timestamp: String) -> Self {
-        let cached_lines = render_role_lines(&role, None, &content, true, &timestamp);
+        let cached_lines = render_role_lines(
+            &role,
+            None,
+            &content,
+            true,
+            &timestamp,
+            PROVISIONAL_TABLE_WIDTH,
+        );
         Self {
             role,
             content,
@@ -97,7 +101,14 @@ impl ConversationEntry {
         index: usize,
         timestamp: String,
     ) -> Self {
-        let cached_lines = render_role_lines(&role, Some(index), &content, true, &timestamp);
+        let cached_lines = render_role_lines(
+            &role,
+            Some(index),
+            &content,
+            true,
+            &timestamp,
+            PROVISIONAL_TABLE_WIDTH,
+        );
         Self {
             role,
             content,
@@ -156,6 +167,7 @@ impl ConversationEntry {
                 &self.content,
                 true,
                 &self.timestamp,
+                text_width as usize,
             );
             self.cached_lines_width = text_width;
             self.cached_width = 0;
@@ -190,6 +202,7 @@ fn render_role_lines(
     content: &str,
     trailing_blank: bool,
     timestamp: &str,
+    table_width: usize,
 ) -> Vec<Line<'static>> {
     let label = role_label(role, index, timestamp);
     let mut lines = Vec::new();
@@ -198,7 +211,8 @@ fn render_role_lines(
         Style::default().fg(role.color()),
     )));
     let display_content = maybe_truncate(content, role);
-    let rendered = into_text_with_renderer(&display_content, &RENDERER);
+    let renderer = markdown_renderer(table_width);
+    let rendered = into_text_with_renderer(&display_content, &renderer);
     for line in rendered.lines {
         let mut prefixed = Line::from(Span::raw("  "));
         prefixed.spans.extend(
@@ -214,13 +228,18 @@ fn render_role_lines(
     lines
 }
 
-fn render_current_response_lines(current_response: &str, timestamp: &str) -> Vec<Line<'static>> {
+fn render_current_response_lines(
+    current_response: &str,
+    timestamp: &str,
+    table_width: usize,
+) -> Vec<Line<'static>> {
     render_role_lines(
         &ConversationRole::Assistant,
         None,
         current_response,
         false,
         timestamp,
+        table_width,
     )
 }
 
@@ -358,8 +377,11 @@ impl<'a> ConversationArea<'a> {
         let response_count = if self.current_response.is_empty() {
             0u16
         } else {
-            let response_lines =
-                render_current_response_lines(self.current_response, self.streaming_timestamp);
+            let response_lines = render_current_response_lines(
+                self.current_response,
+                self.streaming_timestamp,
+                text_width as usize,
+            );
             estimate_wrapped_count(&response_lines, text_width)
         };
 
@@ -370,7 +392,6 @@ impl<'a> ConversationArea<'a> {
     }
 
     pub fn render(&mut self, frame: &mut ratatui::Frame, area: Rect, text_width: u16) {
-        TABLE_WIDTH.store(text_width as usize, Ordering::Relaxed);
         let visible_height = area.height;
 
         let entry_counts = self.compute_entry_counts(text_width);
@@ -398,7 +419,11 @@ impl<'a> ConversationArea<'a> {
         let response_lines = if self.current_response.is_empty() {
             Vec::new()
         } else {
-            render_current_response_lines(self.current_response, self.streaming_timestamp)
+            render_current_response_lines(
+                self.current_response,
+                self.streaming_timestamp,
+                text_width as usize,
+            )
         };
         let response_count = if response_lines.is_empty() {
             0u16
@@ -1620,6 +1645,108 @@ mod tests {
         insta::assert_snapshot!(
             "render_markdown_table_overflow_wraps_cells",
             terminal.backend()
+        );
+    }
+
+    #[test]
+    fn table_wrap_width_is_independent_of_other_renders() {
+        let table = "| Column One | Column Two | Column Three | Column Four |\n\
+                     |------------|------------|--------------|-------------|\n\
+                     | Long value here | Another long value | Yet another long value | Final long value |";
+        let mut entries = vec![ConversationEntry::new(
+            ConversationRole::Assistant,
+            table.to_string(),
+            String::new(),
+        )];
+        // max_scroll re-renders entries without a frame; the table layout must
+        // follow the width passed to wrapped_line_count, not whatever width a
+        // previous or concurrent render stored.
+        let mut area = ConversationArea::new(&mut entries, false, None, "", 0, 5, "");
+        let _ = area.max_scroll(38);
+        let rendered: String = entries[0]
+            .lines()
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let max_line_width = rendered
+            .lines()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_line_width <= 40,
+            "table should wrap to the requested width, widest line is {max_line_width}:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn concurrent_renders_at_different_widths_do_not_interfere() {
+        use std::sync::Barrier;
+
+        let table = "| Column One | Column Two | Column Three | Column Four |\n\
+                     |------------|------------|--------------|-------------|\n\
+                     | Long value here | Another long value | Yet another long value | Final long value |";
+        let barrier = std::sync::Arc::new(Barrier::new(2));
+
+        let wide_barrier = barrier.clone();
+        let wide = std::thread::spawn(move || {
+            let mut entry = ConversationEntry::new(
+                ConversationRole::Assistant,
+                table.to_string(),
+                String::new(),
+            );
+            wide_barrier.wait();
+            entry.wrapped_line_count(118);
+            entry
+                .lines()
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+
+        let narrow = std::thread::spawn(move || {
+            let mut entry = ConversationEntry::new(
+                ConversationRole::Assistant,
+                table.to_string(),
+                String::new(),
+            );
+            barrier.wait();
+            entry.wrapped_line_count(38);
+            entry
+                .lines()
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+
+        let wide_out = wide.join().expect("wide render thread");
+        let narrow_out = narrow.join().expect("narrow render thread");
+
+        assert!(
+            wide_out.contains("Column One"),
+            "wide table should keep header cells intact: {wide_out}"
+        );
+        assert!(
+            narrow_out.contains("Colu"),
+            "narrow table should wrap header cells: {narrow_out}"
         );
     }
 
