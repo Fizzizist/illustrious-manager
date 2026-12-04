@@ -6,6 +6,7 @@ pub mod config;
 pub mod context_files;
 pub mod frontend;
 pub mod logging;
+pub mod mcp;
 pub mod session;
 pub mod timestamp;
 pub mod tools;

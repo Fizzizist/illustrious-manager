@@ -6,6 +6,7 @@ pub mod config;
 pub mod context_files;
 pub mod frontend;
 pub mod logging;
+pub mod mcp;
 pub mod session;
 pub mod timestamp;
 pub mod tools;
@@ -873,5 +874,202 @@ mod tests {
             session.id
         );
         assert!(!dead_path.exists());
+    }
+
+    struct StubTool {
+        name: String,
+        description: String,
+        is_write: bool,
+        schema: serde_json::Value,
+    }
+
+    impl StubTool {
+        fn new(name: &str, description: &str, is_write: bool) -> Self {
+            Self {
+                name: name.to_string(),
+                description: description.to_string(),
+                is_write,
+                schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl tools::Tool for StubTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            &self.description
+        }
+
+        fn input_schema(&self) -> &serde_json::Value {
+            &self.schema
+        }
+
+        fn is_write_tool(&self) -> bool {
+            self.is_write
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+        ) -> std::result::Result<tools::ToolResult, tools::ToolError> {
+            Ok(tools::ToolResult {
+                content: vec![crate::types::ContentBlock::Text("ok".to_string())],
+                is_error: false,
+                agent_events: vec![],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn build_tool_registry_registers_extra_tools_and_skips_collisions() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let session = Arc::new(tokio::sync::Mutex::new(
+            Session::new(None, temp.path().to_path_buf())
+                .await
+                .expect("session"),
+        ));
+        let tools_config = config::ToolsConfig {
+            sandbox_root: temp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let skills = HashMap::new();
+        let chat_mode = crate::types::ChatMode::new(false);
+        let path_locks = Arc::new(PathLocks::new());
+
+        let extra_tools: Vec<Box<dyn tools::Tool>> = vec![
+            Box::new(StubTool::new("mcp__srv__alpha", "first alpha stub", false)),
+            Box::new(StubTool::new("bash", "colliding bash stub", false)),
+            Box::new(StubTool::new(
+                "mcp__srv__alpha",
+                "duplicate alpha stub",
+                false,
+            )),
+        ];
+
+        let registry = build_tool_registry(
+            session,
+            &tools_config,
+            &skills,
+            None,
+            chat_mode,
+            path_locks,
+            extra_tools,
+        )
+        .expect("build_tool_registry should succeed on collision");
+
+        let names = registry.tool_names();
+        assert!(names.contains(&"bash".to_string()));
+        assert!(names.contains(&"edit_file".to_string()));
+        assert!(names.contains(&"write_file".to_string()));
+        assert!(names.contains(&"search".to_string()));
+        assert!(names.contains(&"skill".to_string()));
+        assert!(names.contains(&"mcp__srv__alpha".to_string()));
+
+        let bash_tool = registry.lookup("bash").expect("bash registered");
+        assert_ne!(
+            bash_tool.description(),
+            "colliding bash stub",
+            "built-in bash must not be overwritten by colliding extra tool"
+        );
+
+        let alpha_tool = registry
+            .lookup("mcp__srv__alpha")
+            .expect("mcp__srv__alpha registered");
+        assert_eq!(
+            alpha_tool.description(),
+            "first alpha stub",
+            "first extra tool must be retained on duplicate collision"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_spawner_registry_builder_wires_and_filters_extra_tools() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let sessions_dir = temp.path().join("sessions");
+        let config_path = temp.path().join("config.toml");
+        let config_toml = format!(
+            "backend = \"vertex\"\nsessions_dir = {:?}\n\n[vertex]\nproject = \"test-project\"\nregion = \"us-east5\"\nmodel = \"claude-sonnet-4-20250514\"\n\n[tools]\nsandbox_root = {:?}\n",
+            sessions_dir,
+            temp.path()
+        );
+        std::fs::write(&config_path, config_toml).expect("write temp config");
+        let app_config = config::load_config_from_path(&config_path).expect("load temp config");
+        let app_config_arc = Arc::new(app_config);
+        let factory = Arc::new(BackendFactory::new((*app_config_arc).clone()));
+        let skills = HashMap::new();
+        let chat_mode = crate::types::ChatMode::new(false);
+        let path_locks = Arc::new(PathLocks::new());
+
+        let extra_tools_factory: Arc<dyn Fn() -> Vec<Box<dyn tools::Tool>> + Send + Sync> =
+            Arc::new(|| {
+                vec![
+                    Box::new(StubTool::new("mcp__srv__write_op", "write op", true)),
+                    Box::new(StubTool::new("mcp__srv__read_op", "read op", false)),
+                ]
+            });
+
+        let parent_session = Arc::new(tokio::sync::Mutex::new(
+            Session::new(None, sessions_dir.clone())
+                .await
+                .expect("parent session"),
+        ));
+        let mut parent_registry = build_tool_registry(
+            parent_session,
+            &app_config_arc.tools,
+            &skills,
+            None,
+            chat_mode.clone(),
+            Arc::clone(&path_locks),
+            extra_tools_factory(),
+        )
+        .expect("parent registry");
+
+        let spawner = build_agent_spawner_and_register(
+            &mut parent_registry,
+            &factory,
+            &app_config_arc,
+            &skills,
+            chat_mode,
+            path_locks,
+            extra_tools_factory,
+        )
+        .expect("build_agent_spawner_and_register");
+
+        let sub_session = Arc::new(tokio::sync::Mutex::new(
+            Session::new(None, sessions_dir).await.expect("sub session"),
+        ));
+
+        let default_reg = (spawner.registry_builder)(Arc::clone(&sub_session))
+            .expect("sub-agent default registry");
+        let default_names = default_reg.tool_names();
+        assert!(default_names.contains(&"mcp__srv__write_op".to_string()));
+        assert!(default_names.contains(&"mcp__srv__read_op".to_string()));
+        assert!(default_names.contains(&"bash".to_string()));
+        assert!(default_names.contains(&"agent".to_string()));
+
+        let filtered_reg = (spawner.registry_builder)(Arc::clone(&sub_session))
+            .expect("sub-agent registry for filter")
+            .into_filtered(&["mcp__srv__write_op".to_string()]);
+        assert_eq!(
+            filtered_reg.tool_names(),
+            vec!["mcp__srv__write_op".to_string()]
+        );
+
+        let chat_reg = (spawner.registry_builder)(sub_session)
+            .expect("sub-agent registry for chat")
+            .into_chat_compatible();
+        let chat_names = chat_reg.tool_names();
+        assert!(
+            !chat_names.contains(&"mcp__srv__write_op".to_string()),
+            "write extra tool must be excluded in chat mode"
+        );
+        assert!(
+            chat_names.contains(&"mcp__srv__read_op".to_string()),
+            "read-only extra tool must remain in chat mode"
+        );
     }
 }
