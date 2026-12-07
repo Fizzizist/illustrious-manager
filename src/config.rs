@@ -339,6 +339,8 @@ pub struct AppConfig {
     pub compaction: CompactionConfig,
     #[serde(default)]
     pub retry: RetryConfig,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, crate::mcp::config::McpServerConfig>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -1007,6 +1009,8 @@ pub fn validate(config: &AppConfig, config_path: Option<&Path>) -> Result<()> {
         }
     }
 
+    crate::mcp::config::validate_mcp_servers(&config.mcp_servers)?;
+
     Ok(())
 }
 
@@ -1146,6 +1150,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1173,6 +1178,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_ok());
@@ -1199,6 +1205,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1229,6 +1236,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1259,6 +1267,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_ok());
@@ -1285,6 +1294,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1312,6 +1322,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(msg.contains("vertex"), "should mention backend name");
@@ -1347,6 +1358,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(msg.contains("zai"), "should mention backend name");
@@ -1380,6 +1392,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(msg.contains("Always"), "should mention confirmation mode");
@@ -1409,6 +1422,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(
@@ -1438,6 +1452,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(msg.starts_with("# "), "should start with markdown heading");
@@ -1498,6 +1513,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert!(
@@ -1551,6 +1567,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert_eq!(
@@ -1609,6 +1626,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let resolved = config.resolve_role("fast").expect("should resolve");
         assert_eq!(resolved.backend_name, "vertex");
@@ -1636,6 +1654,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = config.resolve_role("nonexistent");
         assert!(result.is_err());
@@ -1679,6 +1698,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1721,6 +1741,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1752,6 +1773,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1784,6 +1806,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -1816,6 +1839,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_ok());
@@ -1847,6 +1871,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_ok());
@@ -1878,6 +1903,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         apply_overrides(&mut config, None, None, Some("custom-model"));
         assert_eq!(
@@ -1916,6 +1942,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -1954,6 +1981,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -1991,6 +2019,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -2031,6 +2060,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2075,6 +2105,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_ok(), "ollama role with valid config should pass");
@@ -2139,6 +2170,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let msg = generate_config_message(&config);
         assert!(msg.contains("ollama"), "should mention backend name");
@@ -2323,6 +2355,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2359,6 +2392,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2395,6 +2429,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(
@@ -2431,6 +2466,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert!(
@@ -2512,6 +2548,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         apply_overrides(&mut config, None, None, Some("Qwen/Qwen3-235B"));
@@ -2560,6 +2597,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2597,6 +2635,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2683,6 +2722,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2721,6 +2761,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2756,6 +2797,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(
@@ -2793,6 +2835,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2832,6 +2875,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert!(
@@ -2871,6 +2915,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         apply_overrides(&mut config, None, None, Some("grok-code"));
@@ -2929,6 +2974,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -2976,6 +3022,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3111,6 +3158,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3146,6 +3194,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3178,6 +3227,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3213,6 +3263,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(
@@ -3247,6 +3298,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3283,6 +3335,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err(), "whitespace-only base_url should error");
@@ -3314,6 +3367,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3350,6 +3404,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3385,6 +3440,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert!(
@@ -3416,6 +3472,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         assert_eq!(config.models["default"].model, "claude-opus-4-8");
@@ -3447,6 +3504,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
         apply_overrides(&mut config, None, None, Some("claude-sonnet-4-20250514"));
@@ -3489,6 +3547,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3533,6 +3592,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3577,6 +3637,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());
@@ -3621,6 +3682,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let result = validate(&config, None);
         assert!(result.is_err());

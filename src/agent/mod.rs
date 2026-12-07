@@ -5001,6 +5001,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: std::collections::BTreeMap::new(),
         };
         let role = if config.models.contains_key(&config.compaction.role) {
             config.compaction.role.clone()
@@ -5043,6 +5044,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: std::collections::BTreeMap::new(),
         };
         let role = if config.models.contains_key(&config.compaction.role) {
             config.compaction.role.clone()
