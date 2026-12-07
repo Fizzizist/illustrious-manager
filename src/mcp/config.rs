@@ -145,24 +145,26 @@ fn validate_http_url(name: &str, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn validate_mcp_server(name: &str, server: &McpServerConfig) -> anyhow::Result<()> {
+    if !is_valid_server_name(name) {
+        bail!("Invalid MCP server name '{name}': must be non-empty and contain only [a-zA-Z0-9_-]");
+    }
+    match &server.transport {
+        McpTransportConfig::Stdio { command, .. } => {
+            if command.trim().is_empty() {
+                bail!("MCP server '{name}' has an empty command");
+            }
+        }
+        McpTransportConfig::StreamableHttp { url, .. } | McpTransportConfig::Sse { url, .. } => {
+            validate_http_url(name, url)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_mcp_servers(servers: &BTreeMap<String, McpServerConfig>) -> anyhow::Result<()> {
     for (name, server) in servers {
-        if !is_valid_server_name(name) {
-            bail!(
-                "Invalid MCP server name '{name}': must be non-empty and contain only [a-zA-Z0-9_-]"
-            );
-        }
-        match &server.transport {
-            McpTransportConfig::Stdio { command, .. } => {
-                if command.trim().is_empty() {
-                    bail!("MCP server '{name}' has an empty command");
-                }
-            }
-            McpTransportConfig::StreamableHttp { url, .. }
-            | McpTransportConfig::Sse { url, .. } => {
-                validate_http_url(name, url)?;
-            }
-        }
+        validate_mcp_server(name, server)?;
     }
     Ok(())
 }

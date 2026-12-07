@@ -91,7 +91,7 @@ impl Tool for McpTool {
             .await
             .map_err(|e| ToolError::Execution {
                 tool_name: self.full_name.clone(),
-                message: e.to_string(),
+                message: format!("{e:#}"),
             })?;
 
         let content = res.content.into_iter().map(map_content).collect();

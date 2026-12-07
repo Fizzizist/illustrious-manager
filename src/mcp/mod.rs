@@ -99,6 +99,24 @@ impl std::fmt::Display for SseTransportError {
 
 impl std::error::Error for SseTransportError {}
 
+#[derive(Debug)]
+struct SseAuthRequiredError {
+    sse_url: String,
+    www_authenticate: Option<String>,
+}
+
+impl std::fmt::Display for SseAuthRequiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SSE endpoint {} returned HTTP 401 Unauthorized",
+            self.sse_url
+        )
+    }
+}
+
+impl std::error::Error for SseAuthRequiredError {}
+
 struct SseFrame {
     event: Option<String>,
     data: String,
@@ -193,6 +211,44 @@ async fn refresh_bearer_token(
     }
 }
 
+async fn send_sse_request(
+    headers: &HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    auth_manager: Option<&Arc<Mutex<AuthorizationManager>>>,
+    action: &str,
+    build_req: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, SseTransportError> {
+    let token = get_optional_bearer_token(auth_manager).await?;
+
+    let prepare = |tok: Option<&str>| {
+        let mut req = build_req();
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        if let Some(t) = tok {
+            req = req.bearer_auth(t);
+        }
+        req
+    };
+
+    let mut resp = prepare(token.as_deref())
+        .send()
+        .await
+        .map_err(|e| SseTransportError(format!("{action} failed: {e}")))?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && token.is_some()
+        && let Some(mgr) = auth_manager
+        && let Some(fresh_tok) = refresh_bearer_token(mgr).await?
+    {
+        resp = prepare(Some(&fresh_tok))
+            .send()
+            .await
+            .map_err(|e| SseTransportError(format!("{action} retry failed: {e}")))?;
+    }
+
+    Ok(resp)
+}
+
 pub struct SseClientTransport {
     client: reqwest::Client,
     endpoint_url: reqwest::Url,
@@ -220,43 +276,29 @@ impl SseClientTransport {
         let base_url =
             reqwest::Url::parse(sse_url).with_context(|| format!("Invalid SSE URL '{sse_url}'"))?;
 
-        let token = get_optional_bearer_token(auth_manager.as_ref())
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let resp = send_sse_request(
+            &headers,
+            auth_manager.as_ref(),
+            &format!("Failed to connect SSE stream at {sse_url}"),
+            || {
+                client
+                    .get(base_url.clone())
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let mut req = client
-            .get(base_url.clone())
-            .header(reqwest::header::ACCEPT, "text/event-stream");
-        for (k, v) in &headers {
-            req = req.header(k, v);
-        }
-        if let Some(ref tok) = token {
-            req = req.bearer_auth(tok);
-        }
-
-        let mut resp = req
-            .send()
-            .await
-            .with_context(|| format!("Failed to connect SSE stream at {sse_url}"))?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            && token.is_some()
-            && let Some(ref mgr) = auth_manager
-            && let Some(fresh_tok) = refresh_bearer_token(mgr)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        {
-            let mut retry_req = client
-                .get(base_url.clone())
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .bearer_auth(fresh_tok);
-            for (k, v) in &headers {
-                retry_req = retry_req.header(k, v);
-            }
-            resp = retry_req
-                .send()
-                .await
-                .with_context(|| format!("Failed to reconnect SSE stream at {sse_url}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let www_authenticate = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            return Err(anyhow::Error::new(SseAuthRequiredError {
+                sse_url: sse_url.to_string(),
+                www_authenticate,
+            }));
         }
 
         if !resp.status().is_success() {
@@ -351,37 +393,13 @@ impl Transport<RoleClient> for SseClientTransport {
             let body = serde_json::to_vec(&item)
                 .map_err(|e| SseTransportError(format!("Failed to serialize MCP message: {e}")))?;
 
-            let token = get_optional_bearer_token(auth_manager.as_ref()).await?;
-
-            let build_post = |tok: Option<&str>| {
-                let mut req = client
+            let resp = send_sse_request(&headers, auth_manager.as_ref(), "SSE POST", || {
+                client
                     .post(endpoint_url.clone())
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body.clone());
-                for (k, v) in &headers {
-                    req = req.header(k, v);
-                }
-                if let Some(t) = tok {
-                    req = req.bearer_auth(t);
-                }
-                req
-            };
-
-            let mut resp = build_post(token.as_deref())
-                .send()
-                .await
-                .map_err(|e| SseTransportError(format!("SSE POST failed: {e}")))?;
-
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                && token.is_some()
-                && let Some(ref mgr) = auth_manager
-                && let Some(fresh_tok) = refresh_bearer_token(mgr).await?
-            {
-                resp = build_post(Some(&fresh_tok))
-                    .send()
-                    .await
-                    .map_err(|e| SseTransportError(format!("SSE POST retry failed: {e}")))?;
-            }
+                    .body(body.clone())
+            })
+            .await?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -434,6 +452,21 @@ fn default_lifecycle_mode() -> ClientLifecycleMode {
     }
 }
 
+const DEFAULT_PKCE_TIMEOUT_SECS: u64 = 180;
+
+fn effective_connect_timeout(cfg: &McpServerConfig) -> Duration {
+    let default_secs = if cfg
+        .oauth
+        .as_ref()
+        .is_some_and(|o| o.grant_type.as_deref() != Some("client_credentials"))
+    {
+        DEFAULT_PKCE_TIMEOUT_SECS
+    } else {
+        DEFAULT_MCP_TIMEOUT_SECS
+    };
+    Duration::from_secs(cfg.timeout_secs.unwrap_or(default_secs))
+}
+
 impl RmcpConnection {
     pub async fn connect(
         server_name: &str,
@@ -442,6 +475,7 @@ impl RmcpConnection {
     ) -> anyhow::Result<Self> {
         let client_cfg = default_client_config();
         let lifecycle = default_lifecycle_mode();
+        let pkce_timeout = effective_connect_timeout(config);
 
         let service = match &config.transport {
             McpTransportConfig::Stdio { command, args, env } => {
@@ -458,11 +492,26 @@ impl RmcpConnection {
                 if let Some(stderr) = stderr {
                     let name = server_name.to_string();
                     tokio::spawn(async move {
-                        let mut lines = BufReader::new(stderr).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            crate::logging::log_warn(&format!(
-                                "MCP server '{name}' stderr: {line}"
-                            ));
+                        let mut reader = BufReader::new(stderr);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf).await {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    let line = String::from_utf8_lossy(&buf);
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    crate::logging::log_warn(&format!(
+                                        "MCP server '{name}' stderr: {trimmed}"
+                                    ));
+                                }
+                                Err(e) => {
+                                    crate::logging::log_warn(&format!(
+                                        "Error reading MCP server '{name}' stderr: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
                         }
                     });
                 }
@@ -482,16 +531,50 @@ impl RmcpConnection {
 
                 if let Some(oauth) = &config.oauth {
                     let auth_manager =
-                        auth::build_auth_manager(server_name, url, oauth, token_dir).await?;
-                    let auth_client = AuthClient::new(http_client, auth_manager);
-                    let transport =
-                        StreamableHttpClientTransport::with_client(auth_client, transport_cfg);
-                    client_cfg
-                        .serve_with_lifecycle(transport, lifecycle)
-                        .await
-                        .with_context(|| {
-                            format!("Failed to initialize MCP HTTP server '{server_name}'")
-                        })?
+                        auth::build_auth_manager(server_name, url, oauth, token_dir.clone())
+                            .await?;
+                    let auth_client = AuthClient::new(http_client.clone(), auth_manager);
+                    let transport = StreamableHttpClientTransport::with_client(
+                        auth_client,
+                        transport_cfg.clone(),
+                    );
+                    match client_cfg.serve_with_lifecycle(transport, lifecycle).await {
+                        Ok(service) => service,
+                        Err(err)
+                            if err.is_authorization_required()
+                                && oauth.grant_type.as_deref() != Some("client_credentials") =>
+                        {
+                            let challenge = err.auth_challenge().map(str::to_string);
+                            let fresh_mgr =
+                                auth::new_auth_manager(server_name, url, token_dir).await?;
+                            let authorized_mgr = auth::run_pkce_auth_flow(
+                                server_name,
+                                fresh_mgr,
+                                oauth,
+                                challenge.as_deref(),
+                                pkce_timeout,
+                            )
+                            .await?;
+                            let retry_auth_client = AuthClient::new(http_client, authorized_mgr);
+                            let retry_transport = StreamableHttpClientTransport::with_client(
+                                retry_auth_client,
+                                transport_cfg,
+                            );
+                            default_client_config()
+                                .serve_with_lifecycle(retry_transport, default_lifecycle_mode())
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to initialize MCP HTTP server '{server_name}' after OAuth authorization"
+                                    )
+                                })?
+                        }
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("Failed to initialize MCP HTTP server '{server_name}'")
+                            });
+                        }
+                    }
                 } else {
                     let transport =
                         StreamableHttpClientTransport::with_client(http_client, transport_cfg);
@@ -507,15 +590,49 @@ impl RmcpConnection {
                 let parsed_headers = parse_headers(headers)?;
                 let http_client = crate::backend::build_http_client()?;
                 let auth_manager = if let Some(oauth) = &config.oauth {
-                    let mgr = auth::build_auth_manager(server_name, url, oauth, token_dir).await?;
+                    let mgr = auth::build_auth_manager(server_name, url, oauth, token_dir.clone())
+                        .await?;
                     Some(Arc::new(Mutex::new(mgr)))
                 } else {
                     None
                 };
 
-                let transport =
-                    SseClientTransport::connect(http_client, url, parsed_headers, auth_manager)
-                        .await?;
+                let transport = match SseClientTransport::connect(
+                    http_client.clone(),
+                    url,
+                    parsed_headers.clone(),
+                    auth_manager,
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        if let Some(auth_req) = err.downcast_ref::<SseAuthRequiredError>()
+                            && let Some(oauth) = &config.oauth
+                            && oauth.grant_type.as_deref() != Some("client_credentials")
+                        {
+                            let fresh_mgr =
+                                auth::new_auth_manager(server_name, url, token_dir).await?;
+                            let authorized_mgr = auth::run_pkce_auth_flow(
+                                server_name,
+                                fresh_mgr,
+                                oauth,
+                                auth_req.www_authenticate.as_deref(),
+                                pkce_timeout,
+                            )
+                            .await?;
+                            SseClientTransport::connect(
+                                http_client,
+                                url,
+                                parsed_headers,
+                                Some(Arc::new(Mutex::new(authorized_mgr))),
+                            )
+                            .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                };
                 client_cfg
                     .serve_with_lifecycle(transport, lifecycle)
                     .await
@@ -674,8 +791,7 @@ impl McpManager {
             .iter()
             .map(|(name, cfg)| {
                 let name = name.clone();
-                let timeout =
-                    Duration::from_secs(cfg.timeout_secs.unwrap_or(DEFAULT_MCP_TIMEOUT_SECS));
+                let timeout = effective_connect_timeout(cfg);
                 let conn_fut = connector(name.clone(), cfg.clone());
                 async move {
                     let result = tokio::time::timeout(timeout, async {

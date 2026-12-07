@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,8 +7,8 @@ use anyhow::Context;
 use async_trait::async_trait;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
-    ClientCredentialsConfig, CredentialRefreshGuard, CredentialStore, OAuthTokenResponse,
-    StoredCredentials,
+    ClientCredentialsConfig, CredentialRefreshGuard, CredentialStore, OAuthClientConfig,
+    OAuthTokenResponse, StoredCredentials,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -93,35 +93,66 @@ impl FileCredentialStore {
     }
 
     pub async fn save(&self, creds: &StoredOAuthCredentials) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent).await.with_context(|| {
-                format!(
-                    "Failed to create OAuth credential directory {}",
-                    parent.display()
-                )
-            })?;
-        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
+            format!(
+                "Failed to create OAuth credential directory {}",
+                parent.display()
+            )
+        })?;
         let json =
             serde_json::to_string_pretty(creds).context("Failed to serialize OAuth credentials")?;
-        tokio::fs::write(&self.path, json.as_bytes())
-            .await
-            .with_context(|| {
+
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("credentials.json");
+        let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::now_v7()));
+
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+
+        let mut file = opts.open(&tmp_path).await.with_context(|| {
+            format!(
+                "Failed to create temporary OAuth credentials file at {}",
+                tmp_path.display()
+            )
+        })?;
+
+        let write_result = async {
+            file.write_all(json.as_bytes()).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        drop(file);
+
+        if let Err(e) = write_result {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e).with_context(|| {
                 format!(
-                    "Failed to write OAuth credentials at {}",
+                    "Failed to write temporary OAuth credentials at {}",
+                    tmp_path.display()
+                )
+            });
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_path, &self.path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to replace OAuth credentials at {}",
                     self.path.display()
                 )
-            })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to set permissions on OAuth credentials at {}",
-                        self.path.display()
-                    )
-                })?;
+            });
         }
         Ok(())
     }
@@ -273,10 +304,9 @@ impl CredentialStore for FileCredentialStore {
     }
 }
 
-pub async fn build_auth_manager(
+pub async fn new_auth_manager(
     server_name: &str,
     url: &str,
-    oauth: &McpOAuthConfig,
     token_dir: PathBuf,
 ) -> anyhow::Result<AuthorizationManager> {
     let mut manager = AuthorizationManager::new_allowing_private_addresses(url)
@@ -285,19 +315,20 @@ pub async fn build_auth_manager(
             format!("Failed to initialize OAuth manager for MCP server '{server_name}'")
         })?;
     manager.set_credential_store(FileCredentialStore::new(token_dir, server_name));
+    Ok(manager)
+}
+
+pub async fn build_auth_manager(
+    server_name: &str,
+    url: &str,
+    oauth: &McpOAuthConfig,
+    token_dir: PathBuf,
+) -> anyhow::Result<AuthorizationManager> {
+    let mut manager = new_auth_manager(server_name, url, token_dir).await?;
 
     let has_stored = manager.initialize_from_store().await.with_context(|| {
         format!("Failed to load stored OAuth credentials for MCP server '{server_name}'")
     })?;
-
-    if has_stored {
-        if let Some(client_id) = &oauth.client_id {
-            manager.configure_client_id(client_id).with_context(|| {
-                format!("Failed to configure OAuth client_id for MCP server '{server_name}'")
-            })?;
-        }
-        return Ok(manager);
-    }
 
     if oauth.grant_type.as_deref() == Some("client_credentials") {
         let client_id = oauth.client_id.clone().with_context(|| {
@@ -307,10 +338,12 @@ pub async fn build_auth_manager(
             format!("MCP server '{server_name}' client_credentials OAuth requires client_secret")
         })?;
 
-        let resolution = manager.resolve_metadata().await.with_context(|| {
-            format!("Failed to resolve OAuth metadata for MCP server '{server_name}'")
-        })?;
-        manager.set_metadata(resolution.metadata);
+        if !has_stored {
+            let resolution = manager.resolve_metadata().await.with_context(|| {
+                format!("Failed to resolve OAuth metadata for MCP server '{server_name}'")
+            })?;
+            manager.set_metadata(resolution.metadata);
+        }
 
         let cc_config = ClientCredentialsConfig::ClientSecret {
             client_id,
@@ -323,18 +356,39 @@ pub async fn build_auth_manager(
             .with_context(|| {
                 format!("Failed to configure client_credentials for MCP server '{server_name}'")
             })?;
-        manager
-            .exchange_client_credentials(&cc_config)
-            .await
-            .with_context(|| {
-                format!("Failed to exchange client_credentials for MCP server '{server_name}'")
-            })?;
+
+        let needs_exchange = !has_stored
+            || matches!(
+                manager.get_access_token().await,
+                Err(AuthError::AuthorizationRequired)
+            );
+        if needs_exchange {
+            manager
+                .exchange_client_credentials(&cc_config)
+                .await
+                .with_context(|| {
+                    format!("Failed to exchange client_credentials for MCP server '{server_name}'")
+                })?;
+        }
+        return Ok(manager);
+    }
+
+    if has_stored && let Some(client_id) = &oauth.client_id {
+        let mut client_cfg =
+            OAuthClientConfig::new(client_id, url).with_scopes(oauth.scopes.clone());
+        if let Some(client_secret) = &oauth.client_secret {
+            client_cfg = client_cfg.with_client_secret(client_secret);
+        }
+        manager.configure_client(client_cfg).with_context(|| {
+            format!("Failed to configure OAuth client for MCP server '{server_name}'")
+        })?;
     }
 
     Ok(manager)
 }
 
 pub async fn run_pkce_auth_flow(
+    server_name: &str,
     mut auth_manager: AuthorizationManager,
     oauth: &McpOAuthConfig,
     www_authenticate: Option<&str>,
@@ -375,10 +429,20 @@ pub async fn run_pkce_auth_flow(
         .await
         .map_err(|(_, e)| anyhow::anyhow!("Failed to start OAuth authorization session: {e}"))?;
 
+    let auth_url = session.get_authorization_url();
     crate::logging::log_info(&format!(
-        "MCP OAuth authorization required. Open URL in browser: {}",
-        session.get_authorization_url()
+        "MCP OAuth authorization required for '{server_name}'. Open URL in browser: {auth_url}"
     ));
+    // Interactive OAuth browser authorization runs before TUI raw mode starts;
+    // write directly to stderr so users see the authorization URL without --debug.
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "MCP server '{server_name}' requires OAuth authorization. Open this URL in your browser:\n  {auth_url}"
+        );
+        let _ = std::io::stderr().flush();
+    }
 
     let callback_url = tokio::time::timeout(timeout, async {
         loop {

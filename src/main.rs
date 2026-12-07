@@ -224,8 +224,7 @@ async fn main() -> Result<()> {
     let merged_mcp_servers = mcp::config::merge_mcp_servers(&app_config.mcp_servers, &cwd);
     let mut valid_mcp_servers = BTreeMap::new();
     for (name, cfg) in merged_mcp_servers {
-        let single = BTreeMap::from([(name.clone(), cfg.clone())]);
-        match mcp::config::validate_mcp_servers(&single) {
+        match mcp::config::validate_mcp_server(&name, &cfg) {
             Ok(()) => {
                 valid_mcp_servers.insert(name, cfg);
             }
