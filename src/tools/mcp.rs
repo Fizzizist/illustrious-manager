@@ -1,3 +1,108 @@
+use crate::mcp::{McpConnection, McpContent, McpToolSpec};
+use crate::tools::{Tool, ToolError, ToolResult};
+use crate::types::ContentBlock;
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+pub struct McpTool {
+    conn: Arc<dyn McpConnection>,
+    raw_name: String,
+    full_name: String,
+    description: String,
+    schema: Value,
+}
+
+impl McpTool {
+    pub fn new(conn: Arc<dyn McpConnection>, spec: McpToolSpec) -> Self {
+        let full_name = format!("mcp__{}__{}", conn.server_name(), spec.name);
+        let description = spec.description.unwrap_or_default();
+        let schema = normalize_schema(spec.input_schema);
+        Self {
+            conn,
+            raw_name: spec.name,
+            full_name,
+            description,
+            schema,
+        }
+    }
+}
+
+fn normalize_schema(schema: Value) -> Value {
+    let mut map = match schema {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    if matches!(map.get("type"), None | Some(Value::Null)) {
+        map.insert("type".to_string(), Value::String("object".to_string()));
+    }
+    if matches!(map.get("properties"), None | Some(Value::Null)) {
+        map.insert("properties".to_string(), Value::Object(Map::new()));
+    }
+    Value::Object(map)
+}
+
+fn map_content(item: McpContent) -> ContentBlock {
+    match item {
+        McpContent::Text(s) => ContentBlock::Text(s),
+        McpContent::Image { media_type, data } => ContentBlock::Image { media_type, data },
+        McpContent::Resource {
+            uri,
+            text,
+            mime_type,
+        } => {
+            let header = match mime_type {
+                Some(mt) => format!("[resource: {uri} ({mt})]"),
+                None => format!("[resource: {uri}]"),
+            };
+            let formatted = match text {
+                Some(body) => format!("{header}\n{body}"),
+                None => header,
+            };
+            ContentBlock::Text(formatted)
+        }
+        McpContent::Audio { mime_type } => ContentBlock::Text(format!("[audio: {mime_type}]")),
+        McpContent::Other(s) => ContentBlock::Text(s),
+    }
+}
+
+#[async_trait]
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.full_name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn input_schema(&self) -> &Value {
+        &self.schema
+    }
+
+    fn is_write_tool(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let res = self
+            .conn
+            .call_tool(&self.raw_name, input)
+            .await
+            .map_err(|e| ToolError::Execution {
+                tool_name: self.full_name.clone(),
+                message: e.to_string(),
+            })?;
+
+        let content = res.content.into_iter().map(map_content).collect();
+        Ok(ToolResult {
+            content,
+            is_error: res.is_error,
+            agent_events: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

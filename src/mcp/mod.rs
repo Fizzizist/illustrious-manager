@@ -1,6 +1,754 @@
 pub mod auth;
 pub mod config;
 
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use futures::StreamExt;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock as RmcpContentBlock,
+    Implementation, ProtocolVersion, ResourceContents, ServerJsonRpcMessage,
+};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, RunningService, RxJsonRpcMessage,
+    TxJsonRpcMessage,
+};
+use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
+use rmcp::transport::{TokioChildProcess, Transport};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::mcp::config::{DEFAULT_MCP_TIMEOUT_SECS, McpServerConfig, McpTransportConfig};
+use crate::tools::Tool;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpContent {
+    Text(String),
+    Image {
+        media_type: String,
+        data: String,
+    },
+    Resource {
+        uri: String,
+        text: Option<String>,
+        mime_type: Option<String>,
+    },
+    Audio {
+        mime_type: String,
+    },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCallResult {
+    pub content: Vec<McpContent>,
+    pub is_error: bool,
+}
+
+#[async_trait]
+pub trait McpConnection: Send + Sync {
+    fn server_name(&self) -> &str;
+    async fn list_tools(&self) -> anyhow::Result<Vec<McpToolSpec>>;
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<McpCallResult>;
+    async fn shutdown(&self) -> anyhow::Result<()>;
+}
+
+fn parse_headers(
+    headers: &BTreeMap<String, String>,
+) -> anyhow::Result<HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>> {
+    let mut parsed = HashMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+            .with_context(|| format!("Invalid HTTP header name '{k}'"))?;
+        let value = reqwest::header::HeaderValue::from_str(v)
+            .with_context(|| format!("Invalid HTTP header value for '{k}'"))?;
+        parsed.insert(name, value);
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug)]
+pub struct SseTransportError(String);
+
+impl std::fmt::Display for SseTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SseTransportError {}
+
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+}
+
+struct SseFrameDecoder {
+    buf: Vec<u8>,
+    current_event: Option<String>,
+    current_data: Vec<String>,
+}
+
+impl SseFrameDecoder {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            current_event: None,
+            current_data: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn next_frame(&mut self) -> Option<SseFrame> {
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line_raw = String::from_utf8_lossy(&line_bytes);
+            let line = line_raw.trim_end_matches(['\r', '\n']);
+
+            if line.is_empty() {
+                if self.current_event.is_some() || !self.current_data.is_empty() {
+                    let frame = SseFrame {
+                        event: self.current_event.take(),
+                        data: self.current_data.join("\n"),
+                    };
+                    self.current_data.clear();
+                    return Some(frame);
+                }
+                continue;
+            }
+
+            if line.starts_with(':') {
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("event:") {
+                self.current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                self.current_data
+                    .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            }
+        }
+        None
+    }
+}
+
+async fn get_optional_bearer_token(
+    auth_manager: Option<&Arc<Mutex<AuthorizationManager>>>,
+) -> Result<Option<String>, SseTransportError> {
+    let Some(mgr) = auth_manager else {
+        return Ok(None);
+    };
+    let guard = mgr.lock().await;
+    match guard.get_access_token().await {
+        Ok(tok) => Ok(Some(tok)),
+        Err(AuthError::AuthorizationRequired) => Ok(None),
+        Err(e) => Err(SseTransportError(format!("OAuth token error: {e}"))),
+    }
+}
+
+async fn refresh_bearer_token(
+    auth_manager: &Arc<Mutex<AuthorizationManager>>,
+) -> Result<Option<String>, SseTransportError> {
+    let guard = auth_manager.lock().await;
+    match guard.refresh_token().await {
+        Ok(resp) => {
+            let val = serde_json::to_value(&resp).map_err(|e| {
+                SseTransportError(format!("Failed to serialize refreshed token: {e}"))
+            })?;
+            let token = val
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    SseTransportError("Refreshed token missing access_token".to_string())
+                })?;
+            Ok(Some(token))
+        }
+        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
+        Err(e) => Err(SseTransportError(format!("OAuth refresh failed: {e}"))),
+    }
+}
+
+pub struct SseClientTransport {
+    client: reqwest::Client,
+    endpoint_url: reqwest::Url,
+    headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    auth_manager: Option<Arc<Mutex<AuthorizationManager>>>,
+    rx: mpsc::Receiver<ServerJsonRpcMessage>,
+    reader_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for SseClientTransport {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reader_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl SseClientTransport {
+    pub async fn connect(
+        client: reqwest::Client,
+        sse_url: &str,
+        headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+        auth_manager: Option<Arc<Mutex<AuthorizationManager>>>,
+    ) -> anyhow::Result<Self> {
+        let base_url =
+            reqwest::Url::parse(sse_url).with_context(|| format!("Invalid SSE URL '{sse_url}'"))?;
+
+        let token = get_optional_bearer_token(auth_manager.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let mut req = client
+            .get(base_url.clone())
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        for (k, v) in &headers {
+            req = req.header(k, v);
+        }
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .with_context(|| format!("Failed to connect SSE stream at {sse_url}"))?;
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && token.is_some()
+            && let Some(ref mgr) = auth_manager
+            && let Some(fresh_tok) = refresh_bearer_token(mgr)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            let mut retry_req = client
+                .get(base_url.clone())
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .bearer_auth(fresh_tok);
+            for (k, v) in &headers {
+                retry_req = retry_req.header(k, v);
+            }
+            resp = retry_req
+                .send()
+                .await
+                .with_context(|| format!("Failed to reconnect SSE stream at {sse_url}"))?;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("SSE endpoint {sse_url} returned HTTP {status}: {body}");
+        }
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut decoder = SseFrameDecoder::new();
+        let endpoint_url = loop {
+            if let Some(frame) = decoder.next_frame() {
+                if frame.event.as_deref() == Some("endpoint") && !frame.data.trim().is_empty() {
+                    break base_url.join(frame.data.trim()).with_context(|| {
+                        format!(
+                            "Failed to resolve SSE endpoint '{}' against '{}'",
+                            frame.data.trim(),
+                            base_url
+                        )
+                    })?;
+                }
+                continue;
+            }
+
+            let Some(chunk_res) = byte_stream.next().await else {
+                anyhow::bail!("SSE stream at {sse_url} closed before emitting 'endpoint' event");
+            };
+            let chunk = chunk_res.context("Error reading initial SSE endpoint event")?;
+            decoder.push(&chunk);
+        };
+
+        let (tx, rx) = mpsc::channel(64);
+        let sse_url_owned = sse_url.to_string();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                while let Some(frame) = decoder.next_frame() {
+                    let is_message = frame.event.as_deref().is_none_or(|ev| ev == "message");
+                    if !is_message || frame.data.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<ServerJsonRpcMessage>(&frame.data) {
+                        Ok(msg) => {
+                            if tx.send(msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            crate::logging::log_warn(&format!(
+                                "Ignoring malformed SSE JSON-RPC message from {sse_url_owned}: {e}"
+                            ));
+                        }
+                    }
+                }
+
+                match byte_stream.next().await {
+                    Some(Ok(chunk)) => decoder.push(&chunk),
+                    Some(Err(e)) => {
+                        crate::logging::log_warn(&format!(
+                            "SSE stream error from {sse_url_owned}: {e}"
+                        ));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            client,
+            endpoint_url,
+            headers,
+            auth_manager,
+            rx,
+            reader_task: Some(reader_task),
+        })
+    }
+}
+
+impl Transport<RoleClient> for SseClientTransport {
+    type Error = SseTransportError;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let client = self.client.clone();
+        let endpoint_url = self.endpoint_url.clone();
+        let headers = self.headers.clone();
+        let auth_manager = self.auth_manager.clone();
+
+        async move {
+            let body = serde_json::to_vec(&item)
+                .map_err(|e| SseTransportError(format!("Failed to serialize MCP message: {e}")))?;
+
+            let token = get_optional_bearer_token(auth_manager.as_ref()).await?;
+
+            let build_post = |tok: Option<&str>| {
+                let mut req = client
+                    .post(endpoint_url.clone())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone());
+                for (k, v) in &headers {
+                    req = req.header(k, v);
+                }
+                if let Some(t) = tok {
+                    req = req.bearer_auth(t);
+                }
+                req
+            };
+
+            let mut resp = build_post(token.as_deref())
+                .send()
+                .await
+                .map_err(|e| SseTransportError(format!("SSE POST failed: {e}")))?;
+
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                && token.is_some()
+                && let Some(ref mgr) = auth_manager
+                && let Some(fresh_tok) = refresh_bearer_token(mgr).await?
+            {
+                resp = build_post(Some(&fresh_tok))
+                    .send()
+                    .await
+                    .map_err(|e| SseTransportError(format!("SSE POST retry failed: {e}")))?;
+            }
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(SseTransportError(format!(
+                    "SSE POST returned HTTP {status}: {err_body}"
+                )));
+            }
+
+            Ok(())
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        self.rx.recv().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.rx.close();
+        if let Some(handle) = self.reader_task.take() {
+            handle.abort();
+        }
+        Ok(())
+    }
+}
+
+pub struct RmcpConnection {
+    name: String,
+    peer: Peer<RoleClient>,
+    service: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+}
+
+fn default_client_config() -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("illustrious-manager", env!("CARGO_PKG_VERSION")),
+    )
+}
+
+fn default_lifecycle_mode() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![
+            ProtocolVersion::V_2026_07_28,
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_03_26,
+            ProtocolVersion::V_2024_11_05,
+        ],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    }
+}
+
+impl RmcpConnection {
+    pub async fn connect(
+        server_name: &str,
+        config: &McpServerConfig,
+        token_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
+        let client_cfg = default_client_config();
+        let lifecycle = default_lifecycle_mode();
+
+        let service = match &config.transport {
+            McpTransportConfig::Stdio { command, args, env } => {
+                let mut cmd = tokio::process::Command::new(command);
+                cmd.args(args);
+                cmd.envs(env);
+                cmd.kill_on_drop(true);
+
+                let (transport, stderr) = TokioChildProcess::builder(cmd)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .with_context(|| format!("Failed to spawn MCP stdio server '{server_name}'"))?;
+
+                if let Some(stderr) = stderr {
+                    let name = server_name.to_string();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stderr).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            crate::logging::log_warn(&format!(
+                                "MCP server '{name}' stderr: {line}"
+                            ));
+                        }
+                    });
+                }
+
+                client_cfg
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to initialize MCP stdio server '{server_name}'")
+                    })?
+            }
+            McpTransportConfig::StreamableHttp { url, headers } => {
+                let parsed_headers = parse_headers(headers)?;
+                let http_client = crate::backend::build_http_client()?;
+                let transport_cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+                    .custom_headers(parsed_headers);
+
+                if let Some(oauth) = &config.oauth {
+                    let auth_manager =
+                        auth::build_auth_manager(server_name, url, oauth, token_dir).await?;
+                    let auth_client = AuthClient::new(http_client, auth_manager);
+                    let transport =
+                        StreamableHttpClientTransport::with_client(auth_client, transport_cfg);
+                    client_cfg
+                        .serve_with_lifecycle(transport, lifecycle)
+                        .await
+                        .with_context(|| {
+                            format!("Failed to initialize MCP HTTP server '{server_name}'")
+                        })?
+                } else {
+                    let transport =
+                        StreamableHttpClientTransport::with_client(http_client, transport_cfg);
+                    client_cfg
+                        .serve_with_lifecycle(transport, lifecycle)
+                        .await
+                        .with_context(|| {
+                            format!("Failed to initialize MCP HTTP server '{server_name}'")
+                        })?
+                }
+            }
+            McpTransportConfig::Sse { url, headers } => {
+                let parsed_headers = parse_headers(headers)?;
+                let http_client = crate::backend::build_http_client()?;
+                let auth_manager = if let Some(oauth) = &config.oauth {
+                    let mgr = auth::build_auth_manager(server_name, url, oauth, token_dir).await?;
+                    Some(Arc::new(Mutex::new(mgr)))
+                } else {
+                    None
+                };
+
+                let transport =
+                    SseClientTransport::connect(http_client, url, parsed_headers, auth_manager)
+                        .await?;
+                client_cfg
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to initialize MCP SSE server '{server_name}'")
+                    })?
+            }
+        };
+
+        let peer = service.peer().clone();
+        Ok(Self {
+            name: server_name.to_string(),
+            peer,
+            service: Mutex::new(Some(service)),
+        })
+    }
+}
+
+fn map_rmcp_content(block: RmcpContentBlock) -> McpContent {
+    match block {
+        RmcpContentBlock::Text(text) => McpContent::Text(text.text),
+        RmcpContentBlock::Image(img) => McpContent::Image {
+            media_type: img.mime_type,
+            data: img.data,
+        },
+        RmcpContentBlock::Audio(audio) => McpContent::Audio {
+            mime_type: audio.mime_type,
+        },
+        RmcpContentBlock::Resource(emb) => match emb.resource {
+            ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => McpContent::Resource {
+                uri,
+                text: Some(text),
+                mime_type,
+            },
+            ResourceContents::BlobResourceContents { uri, mime_type, .. } => McpContent::Resource {
+                uri,
+                text: None,
+                mime_type,
+            },
+            other => McpContent::Other(format!("{other:?}")),
+        },
+        RmcpContentBlock::ResourceLink(res) => McpContent::Resource {
+            uri: res.uri,
+            text: res.description,
+            mime_type: res.mime_type,
+        },
+        other => McpContent::Other(format!("{other:?}")),
+    }
+}
+
+#[async_trait]
+impl McpConnection for RmcpConnection {
+    fn server_name(&self) -> &str {
+        &self.name
+    }
+
+    async fn list_tools(&self) -> anyhow::Result<Vec<McpToolSpec>> {
+        let tools = self
+            .peer
+            .list_all_tools()
+            .await
+            .with_context(|| format!("Failed to list tools for MCP server '{}'", self.name))?;
+        Ok(tools
+            .into_iter()
+            .map(|t| McpToolSpec {
+                name: t.name.into_owned(),
+                description: t.description.map(|d| d.into_owned()),
+                input_schema: serde_json::Value::Object((*t.input_schema).clone()),
+            })
+            .collect())
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<McpCallResult> {
+        let mut params = CallToolRequestParams::new(name.to_string());
+        match arguments {
+            serde_json::Value::Object(map) => {
+                params = params.with_arguments(map);
+            }
+            serde_json::Value::Null => {}
+            other => {
+                anyhow::bail!("MCP tool '{name}' arguments must be a JSON object, got {other}");
+            }
+        }
+
+        let res =
+            self.peer.call_tool(params).await.with_context(|| {
+                format!("MCP tool '{name}' call failed on server '{}'", self.name)
+            })?;
+
+        let mut content: Vec<McpContent> = res.content.into_iter().map(map_rmcp_content).collect();
+        if content.is_empty()
+            && let Some(structured) = res.structured_content
+        {
+            content.push(McpContent::Text(structured.to_string()));
+        }
+
+        Ok(McpCallResult {
+            content,
+            is_error: res.is_error.unwrap_or(false),
+        })
+    }
+
+    async fn shutdown(&self) -> anyhow::Result<()> {
+        let service = self.service.lock().await.take();
+        if let Some(svc) = service {
+            svc.cancel()
+                .await
+                .with_context(|| format!("Failed to shut down MCP server '{}'", self.name))?;
+        }
+        Ok(())
+    }
+}
+
+pub struct McpManager {
+    connections: Vec<Arc<dyn McpConnection>>,
+    tools: Vec<(Arc<dyn McpConnection>, McpToolSpec)>,
+}
+
+impl McpManager {
+    pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>) -> Self {
+        Self::connect_all_with_token_dir(servers, auth::default_token_dir()).await
+    }
+
+    pub async fn connect_all_with_token_dir(
+        servers: &BTreeMap<String, McpServerConfig>,
+        token_dir: PathBuf,
+    ) -> Self {
+        Self::connect_all_with(servers, move |name, cfg| {
+            let dir = token_dir.clone();
+            async move {
+                let conn = RmcpConnection::connect(&name, &cfg, dir).await?;
+                Ok(Arc::new(conn) as Arc<dyn McpConnection>)
+            }
+        })
+        .await
+    }
+
+    pub async fn connect_all_with<F, Fut>(
+        servers: &BTreeMap<String, McpServerConfig>,
+        mut connector: F,
+    ) -> Self
+    where
+        F: FnMut(String, McpServerConfig) -> Fut,
+        Fut: Future<Output = anyhow::Result<Arc<dyn McpConnection>>>,
+    {
+        let futs: Vec<_> = servers
+            .iter()
+            .map(|(name, cfg)| {
+                let name = name.clone();
+                let timeout =
+                    Duration::from_secs(cfg.timeout_secs.unwrap_or(DEFAULT_MCP_TIMEOUT_SECS));
+                let conn_fut = connector(name.clone(), cfg.clone());
+                async move {
+                    let result = tokio::time::timeout(timeout, async {
+                        let conn = conn_fut.await?;
+                        let specs = conn.list_tools().await?;
+                        Ok::<_, anyhow::Error>((conn, specs))
+                    })
+                    .await;
+                    (name, result)
+                }
+            })
+            .collect();
+
+        let outcomes = futures::future::join_all(futs).await;
+
+        let mut connections = Vec::new();
+        let mut tools = Vec::new();
+        for (name, outcome) in outcomes {
+            match outcome {
+                Ok(Ok((conn, specs))) => {
+                    for spec in specs {
+                        tools.push((Arc::clone(&conn), spec));
+                    }
+                    connections.push(conn);
+                }
+                Ok(Err(e)) => {
+                    crate::logging::log_warn(&format!(
+                        "Skipping MCP server '{name}' due to connection error: {e:#}"
+                    ));
+                }
+                Err(_) => {
+                    crate::logging::log_warn(&format!(
+                        "Skipping MCP server '{name}': connection timed out"
+                    ));
+                }
+            }
+        }
+
+        Self { connections, tools }
+    }
+
+    pub fn connected_servers(&self) -> Vec<String> {
+        self.connections
+            .iter()
+            .map(|c| c.server_name().to_string())
+            .collect()
+    }
+
+    pub fn tools(&self) -> Vec<Box<dyn Tool>> {
+        self.tools
+            .iter()
+            .map(|(conn, spec)| {
+                Box::new(crate::tools::mcp::McpTool::new(
+                    Arc::clone(conn),
+                    spec.clone(),
+                )) as Box<dyn Tool>
+            })
+            .collect()
+    }
+
+    pub async fn shutdown(&self) {
+        let futs = self.connections.iter().map(|conn| async move {
+            if let Err(e) = conn.shutdown().await {
+                crate::logging::log_warn(&format!(
+                    "Error shutting down MCP server '{}': {e:#}",
+                    conn.server_name()
+                ));
+            }
+        });
+        futures::future::join_all(futs).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,9 +1482,17 @@ while True:
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocolVersion": "2026-07-28",
+                                    "resultType": "complete",
+                                    "supportedVersions": ["2026-07-28"],
                                     "capabilities": {"tools": {}},
-                                    "serverInfo": {"name": "http26", "version": "1.0"}
+                                    "ttlMs": 0,
+                                    "cacheScope": "private",
+                                    "_meta": {
+                                        "io.modelcontextprotocol/serverInfo": {
+                                            "name": "http26",
+                                            "version": "1.0"
+                                        }
+                                    }
                                 }
                             }),
                             "tools/list" => serde_json::json!({

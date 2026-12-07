@@ -14,7 +14,7 @@ pub mod types;
 
 use anyhow::Result;
 use clap::Parser;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -206,6 +206,46 @@ async fn main() -> Result<()> {
         .for_role(cli.role.as_deref().unwrap_or("default"))
         .await?;
 
+    if cli.debug {
+        logging::init_global(Some(create_log_path()?))?;
+    }
+    let mut logger: Option<Logger> = if cli.debug {
+        Some(Logger::new(None)?)
+    } else {
+        None
+    };
+
+    if let Some(ref mut log) = logger {
+        log.log_config(&app_config)?;
+        log.flush()?;
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let merged_mcp_servers = mcp::config::merge_mcp_servers(&app_config.mcp_servers, &cwd);
+    let mut valid_mcp_servers = BTreeMap::new();
+    for (name, cfg) in merged_mcp_servers {
+        let single = BTreeMap::from([(name.clone(), cfg.clone())]);
+        match mcp::config::validate_mcp_servers(&single) {
+            Ok(()) => {
+                valid_mcp_servers.insert(name, cfg);
+            }
+            Err(e) => {
+                logging::log_warn(&format!("Skipping invalid MCP server '{name}': {e}"));
+            }
+        }
+    }
+    let mcp_manager = if valid_mcp_servers.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            mcp::McpManager::connect_all(&valid_mcp_servers).await,
+        ))
+    };
+    let extra_tools_factory: Arc<dyn Fn() -> Vec<Box<dyn tools::Tool>> + Send + Sync> = {
+        let mgr = mcp_manager.clone();
+        Arc::new(move || mgr.as_ref().map_or_else(Vec::new, |m| m.tools()))
+    };
+
     let skills = discover_skills_from_env();
 
     let session = Session::new(startup_session_id, app_config.sessions_dir.clone()).await?;
@@ -222,6 +262,7 @@ async fn main() -> Result<()> {
         None,
         chat_mode.clone(),
         Arc::clone(&path_locks),
+        extra_tools_factory(),
     )?;
 
     let spawner = build_agent_spawner_and_register(
@@ -231,6 +272,7 @@ async fn main() -> Result<()> {
         &skills,
         chat_mode.clone(),
         path_locks,
+        extra_tools_factory,
     )?;
 
     let agent = Arc::new(
@@ -252,20 +294,6 @@ async fn main() -> Result<()> {
         .with_compaction_spawner(spawner)
         .with_chat_mode(chat_mode),
     );
-
-    if cli.debug {
-        logging::init_global(Some(create_log_path()?))?;
-    }
-    let mut logger: Option<Logger> = if cli.debug {
-        Some(Logger::new(None)?)
-    } else {
-        None
-    };
-
-    if let Some(ref mut log) = logger {
-        log.log_config(&app_config)?;
-        log.flush()?;
-    }
 
     let frontend_result = match mode {
         Mode::SingleShot {
@@ -306,6 +334,10 @@ async fn main() -> Result<()> {
             .await
         }
     };
+
+    if let Some(ref mgr) = mcp_manager {
+        mgr.shutdown().await;
+    }
 
     if let Err(e) = agent.checkpoint_session().await {
         logging::log_error(&format!("checkpoint_session failed: {e}"));
@@ -362,6 +394,7 @@ fn build_tool_registry(
     agent_tool: Option<AgentTool>,
     chat_mode: crate::types::ChatMode,
     path_locks: Arc<PathLocks>,
+    extra_tools: Vec<Box<dyn tools::Tool>>,
 ) -> Result<ToolRegistry> {
     let sandbox_policy = SandboxPolicy::new(Path::new(&tools_config.sandbox_root));
     let sandbox_policy = extend_sandbox_with_tmp(sandbox_policy);
@@ -394,6 +427,17 @@ fn build_tool_registry(
     if let Some(tool) = agent_tool {
         reg.register(Box::new(tool))?;
     }
+    for tool in extra_tools {
+        match reg.register(tool) {
+            Ok(()) => {}
+            Err(tools::ToolError::AlreadyRegistered { tool_name }) => {
+                logging::log_warn(&format!(
+                    "Skipping duplicate extra tool '{tool_name}': already registered"
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(reg)
 }
 
@@ -409,6 +453,7 @@ fn build_agent_spawner_and_register(
     skills: &HashMap<String, PathBuf>,
     chat_mode: crate::types::ChatMode,
     path_locks: Arc<PathLocks>,
+    extra_tools_factory: Arc<dyn Fn() -> Vec<Box<dyn tools::Tool>> + Send + Sync>,
 ) -> Result<Arc<agent::AgentSpawner>> {
     let factory_clone = Arc::clone(factory);
     let app_config_clone = Arc::clone(app_config);
@@ -437,6 +482,7 @@ fn build_agent_spawner_and_register(
                     agent_tool,
                     chat_mode_clone.clone(),
                     Arc::clone(&path_locks),
+                    extra_tools_factory(),
                 )
             }
         }),

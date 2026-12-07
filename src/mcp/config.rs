@@ -1,3 +1,206 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct McpOAuthConfig {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub grant_type: Option<String>,
+}
+
+impl fmt::Debug for McpOAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scopes", &self.scopes)
+            .field("grant_type", &self.grant_type)
+            .finish()
+    }
+}
+
+struct RedactedMap<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedMap<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McpTransportConfig {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing)]
+        env: BTreeMap<String, String>,
+    },
+    #[serde(alias = "http")]
+    StreamableHttp {
+        url: String,
+        #[serde(default, skip_serializing)]
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
+        url: String,
+        #[serde(default, skip_serializing)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl fmt::Debug for McpTransportConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stdio { command, args, env } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &RedactedMap(env))
+                .finish(),
+            Self::StreamableHttp { url, headers } => f
+                .debug_struct("StreamableHttp")
+                .field("url", url)
+                .field("headers", &RedactedMap(headers))
+                .finish(),
+            Self::Sse { url, headers } => f
+                .debug_struct("Sse")
+                .field("url", url)
+                .field("headers", &RedactedMap(headers))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct McpServerConfig {
+    #[serde(flatten)]
+    pub transport: McpTransportConfig,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
+}
+
+#[derive(Deserialize)]
+struct McpJsonFile {
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, serde_json::Value>,
+}
+
+pub fn parse_mcp_json(json: &str) -> anyhow::Result<BTreeMap<String, McpServerConfig>> {
+    let raw: McpJsonFile =
+        serde_json::from_str(json).context("Failed to parse MCP JSON configuration")?;
+    let mut servers = BTreeMap::new();
+    for (name, mut val) in raw.mcp_servers {
+        if let Some(obj) = val.as_object_mut()
+            && !obj.contains_key("type")
+        {
+            obj.insert(
+                "type".to_string(),
+                serde_json::Value::String("stdio".to_string()),
+            );
+        }
+        let cfg: McpServerConfig = serde_json::from_value(val)
+            .with_context(|| format!("Invalid MCP server entry '{name}'"))?;
+        servers.insert(name, cfg);
+    }
+    Ok(servers)
+}
+
+fn is_valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn validate_http_url(name: &str, url: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .with_context(|| format!("MCP server '{name}' has invalid URL '{url}'"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("MCP server '{name}' URL '{url}' must use 'http' or 'https' scheme (got '{scheme}')");
+    }
+    if parsed.host_str().is_none() {
+        bail!("MCP server '{name}' URL '{url}' is missing a host");
+    }
+    Ok(())
+}
+
+pub fn validate_mcp_servers(servers: &BTreeMap<String, McpServerConfig>) -> anyhow::Result<()> {
+    for (name, server) in servers {
+        if !is_valid_server_name(name) {
+            bail!(
+                "Invalid MCP server name '{name}': must be non-empty and contain only [a-zA-Z0-9_-]"
+            );
+        }
+        match &server.transport {
+            McpTransportConfig::Stdio { command, .. } => {
+                if command.trim().is_empty() {
+                    bail!("MCP server '{name}' has an empty command");
+                }
+            }
+            McpTransportConfig::StreamableHttp { url, .. }
+            | McpTransportConfig::Sse { url, .. } => {
+                validate_http_url(name, url)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_project_mcp_servers(dir: &Path) -> BTreeMap<String, McpServerConfig> {
+    let path = dir.join(".mcp.json");
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(e) => {
+            crate::logging::log_warn(&format!(
+                "Failed to read project MCP config at {}: {e}",
+                path.display()
+            ));
+            return BTreeMap::new();
+        }
+    };
+    match parse_mcp_json(&content) {
+        Ok(servers) => servers,
+        Err(e) => {
+            crate::logging::log_warn(&format!(
+                "Failed to parse project MCP config at {}: {e}",
+                path.display()
+            ));
+            BTreeMap::new()
+        }
+    }
+}
+
+pub fn merge_mcp_servers(
+    global: &BTreeMap<String, McpServerConfig>,
+    project_dir: &Path,
+) -> BTreeMap<String, McpServerConfig> {
+    let mut merged = global.clone();
+    merged.extend(load_project_mcp_servers(project_dir));
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

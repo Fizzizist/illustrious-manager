@@ -420,6 +420,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         });
 
         // Spawner that wires ImmediateTextBackend bypassing real auth.

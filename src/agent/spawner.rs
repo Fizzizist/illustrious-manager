@@ -432,6 +432,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 

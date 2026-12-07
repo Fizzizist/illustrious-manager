@@ -1,3 +1,438 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use async_trait::async_trait;
+use rmcp::transport::auth::{
+    AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
+    ClientCredentialsConfig, CredentialRefreshGuard, CredentialStore, OAuthTokenResponse,
+    StoredCredentials,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+use crate::mcp::config::McpOAuthConfig;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOAuthCredentials {
+    pub client_id: String,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub token_type: String,
+    pub expires_at: Option<u64>,
+    pub scopes: Vec<String>,
+}
+
+impl fmt::Debug for StoredOAuthCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredOAuthCredentials")
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+pub fn default_token_dir() -> PathBuf {
+    dirs::config_dir()
+        .map(|d| d.join("illustrious-manager").join("mcp-tokens"))
+        .unwrap_or_else(|| PathBuf::from("./mcp-tokens"))
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub struct FileCredentialStore {
+    path: PathBuf,
+    refresh_guard: Arc<Mutex<()>>,
+}
+
+impl FileCredentialStore {
+    pub fn new(dir: PathBuf, server_name: &str) -> Self {
+        Self {
+            path: dir.join(format!("{server_name}.json")),
+            refresh_guard: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub async fn load(&self) -> anyhow::Result<Option<StoredOAuthCredentials>> {
+        let contents = match tokio::fs::read_to_string(&self.path).await {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read OAuth credentials at {}",
+                        self.path.display()
+                    )
+                });
+            }
+        };
+        let creds: StoredOAuthCredentials = serde_json::from_str(&contents).with_context(|| {
+            format!(
+                "Failed to parse OAuth credentials at {}",
+                self.path.display()
+            )
+        })?;
+        Ok(Some(creds))
+    }
+
+    pub async fn save(&self, creds: &StoredOAuthCredentials) -> anyhow::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!(
+                    "Failed to create OAuth credential directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let json =
+            serde_json::to_string_pretty(creds).context("Failed to serialize OAuth credentials")?;
+        tokio::fs::write(&self.path, json.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to write OAuth credentials at {}",
+                    self.path.display()
+                )
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to set permissions on OAuth credentials at {}",
+                        self.path.display()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub async fn clear(&self) -> anyhow::Result<()> {
+        match tokio::fs::remove_file(&self.path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "Failed to remove OAuth credentials at {}",
+                    self.path.display()
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenResponseFields {
+    access_token: String,
+    token_type: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[async_trait]
+impl CredentialStore for FileCredentialStore {
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        let guard = Arc::clone(&self.refresh_guard).lock_owned().await;
+        Ok(Some(CredentialRefreshGuard::new(guard)))
+    }
+
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        let Some(creds) = self
+            .load()
+            .await
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        let mut token_json = serde_json::Map::new();
+        token_json.insert(
+            "access_token".to_string(),
+            serde_json::Value::String(creds.access_token),
+        );
+        let token_type = if creds.token_type.is_empty() {
+            "Bearer".to_string()
+        } else {
+            creds.token_type
+        };
+        token_json.insert(
+            "token_type".to_string(),
+            serde_json::Value::String(token_type),
+        );
+        if let Some(refresh) = creds.refresh_token {
+            token_json.insert(
+                "refresh_token".to_string(),
+                serde_json::Value::String(refresh),
+            );
+        }
+        if !creds.scopes.is_empty() {
+            token_json.insert(
+                "scope".to_string(),
+                serde_json::Value::String(creds.scopes.join(" ")),
+            );
+        }
+
+        // Leave expires_in and token_received_at as None when expires_at is absent
+        // so rmcp uses the token and reactively refreshes on 401.
+        let token_received_at = if let Some(ts) = creds.expires_at {
+            let now = now_epoch_secs();
+            let remaining = ts.saturating_sub(now);
+            token_json.insert(
+                "expires_in".to_string(),
+                serde_json::Value::Number(serde_json::Number::from(remaining)),
+            );
+            Some(now)
+        } else {
+            None
+        };
+
+        let token_response: OAuthTokenResponse =
+            serde_json::from_value(serde_json::Value::Object(token_json))
+                .map_err(|e| AuthError::CredentialStoreError(e.to_string()))?;
+
+        Ok(Some(StoredCredentials::new(
+            creds.client_id,
+            Some(token_response),
+            creds.scopes,
+            token_received_at,
+        )))
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        let Some(token_response) = credentials.token_response else {
+            return self
+                .clear()
+                .await
+                .map_err(|e| AuthError::CredentialStoreError(e.to_string()));
+        };
+
+        let val = serde_json::to_value(&token_response)
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))?;
+        let fields: TokenResponseFields = serde_json::from_value(val)
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))?;
+
+        let expires_at = fields.expires_in.map(|secs| {
+            credentials
+                .token_received_at
+                .unwrap_or_else(now_epoch_secs)
+                .saturating_add(secs)
+        });
+        let scopes = if !credentials.granted_scopes.is_empty() {
+            credentials.granted_scopes
+        } else if let Some(scope_str) = fields.scope {
+            scope_str.split_whitespace().map(str::to_string).collect()
+        } else {
+            Vec::new()
+        };
+        let token_type = if fields.token_type.eq_ignore_ascii_case("bearer") {
+            "Bearer".to_string()
+        } else {
+            fields.token_type
+        };
+
+        let stored = StoredOAuthCredentials {
+            client_id: credentials.client_id,
+            access_token: fields.access_token,
+            refresh_token: fields.refresh_token,
+            token_type,
+            expires_at,
+            scopes,
+        };
+        self.save(&stored)
+            .await
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.clear()
+            .await
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))
+    }
+}
+
+pub async fn build_auth_manager(
+    server_name: &str,
+    url: &str,
+    oauth: &McpOAuthConfig,
+    token_dir: PathBuf,
+) -> anyhow::Result<AuthorizationManager> {
+    let mut manager = AuthorizationManager::new_allowing_private_addresses(url)
+        .await
+        .with_context(|| {
+            format!("Failed to initialize OAuth manager for MCP server '{server_name}'")
+        })?;
+    manager.set_credential_store(FileCredentialStore::new(token_dir, server_name));
+
+    let has_stored = manager.initialize_from_store().await.with_context(|| {
+        format!("Failed to load stored OAuth credentials for MCP server '{server_name}'")
+    })?;
+
+    if has_stored {
+        if let Some(client_id) = &oauth.client_id {
+            manager.configure_client_id(client_id).with_context(|| {
+                format!("Failed to configure OAuth client_id for MCP server '{server_name}'")
+            })?;
+        }
+        return Ok(manager);
+    }
+
+    if oauth.grant_type.as_deref() == Some("client_credentials") {
+        let client_id = oauth.client_id.clone().with_context(|| {
+            format!("MCP server '{server_name}' client_credentials OAuth requires client_id")
+        })?;
+        let client_secret = oauth.client_secret.clone().with_context(|| {
+            format!("MCP server '{server_name}' client_credentials OAuth requires client_secret")
+        })?;
+
+        let resolution = manager.resolve_metadata().await.with_context(|| {
+            format!("Failed to resolve OAuth metadata for MCP server '{server_name}'")
+        })?;
+        manager.set_metadata(resolution.metadata);
+
+        let cc_config = ClientCredentialsConfig::ClientSecret {
+            client_id,
+            client_secret,
+            scopes: oauth.scopes.clone(),
+            resource: Some(url.to_string()),
+        };
+        manager
+            .configure_client_credentials(&cc_config)
+            .with_context(|| {
+                format!("Failed to configure client_credentials for MCP server '{server_name}'")
+            })?;
+        manager
+            .exchange_client_credentials(&cc_config)
+            .await
+            .with_context(|| {
+                format!("Failed to exchange client_credentials for MCP server '{server_name}'")
+            })?;
+    }
+
+    Ok(manager)
+}
+
+pub async fn run_pkce_auth_flow(
+    mut auth_manager: AuthorizationManager,
+    oauth: &McpOAuthConfig,
+    www_authenticate: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<AuthorizationManager> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("Failed to bind localhost OAuth callback listener")?;
+    let port = listener
+        .local_addr()
+        .context("Failed to read OAuth callback listener address")?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+    let resolution = auth_manager
+        .resolve_metadata_from_challenge(www_authenticate)
+        .await
+        .context("Failed to resolve OAuth metadata for PKCE flow")?;
+    auth_manager.set_metadata(resolution.metadata);
+
+    let mut req = AuthorizationRequest::new(&redirect_uri).with_client_name("illustrious-manager");
+    if let Some(challenge) = www_authenticate {
+        req = req.with_challenge(challenge);
+    }
+    if !oauth.scopes.is_empty() {
+        req = req.with_scopes(oauth.scopes.clone());
+    } else {
+        req = req.with_initial_scope_selection();
+    }
+    if let Some(client_id) = &oauth.client_id {
+        req = req.with_preregistered_client(client_id);
+    }
+    if let Some(client_secret) = &oauth.client_secret {
+        req = req.with_client_secret(client_secret);
+    }
+
+    let session = AuthorizationSession::new(auth_manager, req)
+        .await
+        .map_err(|(_, e)| anyhow::anyhow!("Failed to start OAuth authorization session: {e}"))?;
+
+    crate::logging::log_info(&format!(
+        "MCP OAuth authorization required. Open URL in browser: {}",
+        session.get_authorization_url()
+    ));
+
+    let callback_url = tokio::time::timeout(timeout, async {
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .context("Failed to accept OAuth callback connection")?;
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let target = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+
+            if !target.starts_with("/callback") {
+                let body = b"Not Found";
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = write_half.write_all(resp.as_bytes()).await;
+                let _ = write_half.write_all(body).await;
+                let _ = write_half.flush().await;
+                continue;
+            }
+
+            let body = b"<html><body>Authorization complete. You may close this window.</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = write_half.write_all(resp.as_bytes()).await;
+            let _ = write_half.write_all(body).await;
+            let _ = write_half.flush().await;
+
+            return Ok::<String, anyhow::Error>(format!("http://127.0.0.1:{port}{target}"));
+        }
+    })
+    .await
+    .context("Timed out waiting for OAuth callback")??;
+
+    session
+        .handle_callback_url(&callback_url)
+        .await
+        .context("Failed to exchange OAuth authorization code")?;
+
+    Ok(session.auth_manager)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,9 +771,17 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocolVersion": "2026-07-28",
+                                        "resultType": "complete",
+                                        "supportedVersions": ["2026-07-28"],
                                         "capabilities": {"tools": {}},
-                                        "serverInfo": {"name": "oauth_srv", "version": "1.0"}
+                                        "ttlMs": 0,
+                                        "cacheScope": "private",
+                                        "_meta": {
+                                            "io.modelcontextprotocol/serverInfo": {
+                                                "name": "oauth_srv",
+                                                "version": "1.0"
+                                            }
+                                        }
                                     }
                                 }),
                                 "initialize" => serde_json::json!({

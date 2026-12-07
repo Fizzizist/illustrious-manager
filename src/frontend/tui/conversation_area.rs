@@ -1128,6 +1128,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: std::collections::BTreeMap::new(),
         };
         let mut entries = vec![ConversationEntry::new(
             ConversationRole::Info,

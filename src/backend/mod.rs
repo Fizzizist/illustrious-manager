@@ -413,6 +413,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let factory = super::BackendFactory::new(config);
 
@@ -460,6 +461,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -490,6 +492,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config_missing.models.insert(
             "anth-role".to_string(),
@@ -551,6 +554,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let factory = super::BackendFactory::new(config);
 
@@ -1131,6 +1135,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -1177,6 +1182,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         config.normalize_back_compat();
 
@@ -1224,6 +1230,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let factory = super::BackendFactory::new(config);
 
@@ -1275,6 +1282,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let factory = super::BackendFactory::new(config);
 
@@ -1326,6 +1334,7 @@ mod tests {
                 thinking: None,
                 compaction: CompactionConfig::default(),
                 retry: RetryConfig::default(),
+                mcp_servers: BTreeMap::new(),
             }
         };
 
@@ -1388,6 +1397,7 @@ mod tests {
             thinking: None,
             compaction: CompactionConfig::default(),
             retry: RetryConfig::default(),
+            mcp_servers: BTreeMap::new(),
         };
         let factory = super::BackendFactory::new(config);
 
