@@ -1757,4 +1757,59 @@ while True:
         manager.shutdown().await;
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn stdio_transport_keeps_stderr_pipe_open_after_invalid_utf8_bytes() {
+        let dir = tempfile::TempDir::new().expect("create temp dir");
+        let bin_path = dir.path().join("mock_stdio_mcp");
+        let fixture_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mock_stdio_mcp.rs");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = tokio::process::Command::new(rustc)
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .await
+            .expect("invoke rustc for mock_stdio_mcp fixture");
+        assert!(status.success(), "compiling mock_stdio_mcp fixture failed");
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "utf8_stdio".to_string(),
+            McpServerConfig {
+                transport: McpTransportConfig::Stdio {
+                    command: bin_path.to_string_lossy().into_owned(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+                timeout_secs: Some(5),
+                oauth: None,
+            },
+        );
+
+        let manager = McpManager::connect_all(&servers).await;
+        assert_eq!(manager.connected_servers(), vec!["utf8_stdio"]);
+
+        let tools = manager.tools();
+        let probe = find_tool(&tools, "mcp__utf8_stdio__probe_stderr");
+        let result = probe
+            .execute(serde_json::json!({}))
+            .await
+            .expect("probe_stderr tool call should succeed");
+
+        assert!(
+            !result.is_error,
+            "child stderr pipe must stay open after invalid UTF-8 bytes, got: {:?}",
+            result.content
+        );
+        assert_eq!(
+            result.content,
+            vec![ContentBlock::Text("stderr-ok".to_string())]
+        );
+
+        manager.shutdown().await;
+    }
 }

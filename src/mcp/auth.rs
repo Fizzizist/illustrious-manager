@@ -913,4 +913,668 @@ mod tests {
         manager.shutdown().await;
         server_task.abort();
     }
+
+    fn request_has_client_secret(
+        req: &HttpRequest,
+        expected_id: &str,
+        expected_secret: &str,
+    ) -> bool {
+        let body_str = String::from_utf8_lossy(&req.body);
+        let form_ok = body_str
+            .split('&')
+            .any(|p| p == format!("client_id={expected_id}"))
+            && body_str
+                .split('&')
+                .any(|p| p == format!("client_secret={expected_secret}"));
+        if form_ok {
+            return true;
+        }
+        if let Some(auth) = req.headers.get("authorization")
+            && let Some(encoded) = auth.strip_prefix("Basic ")
+        {
+            use base64::Engine;
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded)
+                && let Ok(pair) = String::from_utf8(decoded)
+            {
+                return pair == format!("{expected_id}:{expected_secret}");
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn file_credential_store_save_replaces_file_atomically_with_private_permissions() {
+        let dir = tempfile::TempDir::new().expect("create temp dir");
+        let store = FileCredentialStore::new(dir.path().to_path_buf(), "atomic_srv");
+
+        let creds1 = StoredOAuthCredentials {
+            client_id: "client-1".to_string(),
+            access_token: "token-1".to_string(),
+            refresh_token: Some("refresh-1".to_string()),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(1_800_000_000),
+            scopes: vec!["mcp:read".to_string()],
+        };
+        store.save(&creds1).await.expect("save creds1");
+
+        let path = dir.path().join("atomic_srv.json");
+        let mut reader = std::fs::File::open(&path).expect("open saved credentials");
+
+        let creds2 = StoredOAuthCredentials {
+            client_id: "client-2".to_string(),
+            access_token: "token-2".to_string(),
+            refresh_token: Some("refresh-2".to_string()),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(1_900_000_000),
+            scopes: vec!["mcp:write".to_string()],
+        };
+        store.save(&creds2).await.expect("overwrite with creds2");
+
+        let mut snapshot = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut snapshot)
+            .expect("read pre-overwrite open handle");
+        let parsed_snapshot: StoredOAuthCredentials = serde_json::from_str(&snapshot)
+            .expect("pre-overwrite open handle must still contain valid JSON");
+        assert_eq!(
+            parsed_snapshot, creds1,
+            "save must atomically replace the credential file instead of truncating in place"
+        );
+
+        let loaded = store
+            .load()
+            .await
+            .expect("load creds2")
+            .expect("creds2 should exist");
+        assert_eq!(loaded, creds2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("stat credential file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "credential file must have 0o600 permissions, got {mode:o}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_credentials_renews_expired_cached_token_on_reconnect() {
+        let token_dir = tempfile::TempDir::new().expect("create token dir");
+        let seed_store = FileCredentialStore::new(token_dir.path().to_path_buf(), "cc_srv");
+        seed_store
+            .save(&StoredOAuthCredentials {
+                client_id: "cc-client".to_string(),
+                access_token: "stale-cc-token".to_string(),
+                refresh_token: None,
+                token_type: "Bearer".to_string(),
+                expires_at: Some(1),
+                scopes: vec!["mcp:tools".to_string()],
+            })
+            .await
+            .expect("seed expired client_credentials token");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp listener");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}");
+
+        let token_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_requests_clone = Arc::clone(&token_requests);
+        let base_url_clone = base_url.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let token_reqs = Arc::clone(&token_requests_clone);
+                let base = base_url_clone.clone();
+
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+
+                    while let Ok(Some(req)) = read_http_request(&mut reader).await {
+                        if req.method == "GET"
+                            && req
+                                .target
+                                .starts_with("/.well-known/oauth-protected-resource")
+                        {
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "resource": format!("{base}/mcp"),
+                                "authorization_servers": [base],
+                            }))
+                            .expect("serialize protected resource metadata");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.method == "GET"
+                            && (req
+                                .target
+                                .starts_with("/.well-known/oauth-authorization-server")
+                                || req.target.starts_with("/.well-known/openid-configuration"))
+                        {
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "issuer": base,
+                                "authorization_endpoint": format!("{base}/oauth/authorize"),
+                                "token_endpoint": format!("{base}/oauth/token"),
+                                "response_types_supported": ["code"],
+                                "grant_types_supported": ["client_credentials"],
+                                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                            }))
+                            .expect("serialize authorization server metadata");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.method == "POST" && req.target == "/oauth/token" {
+                            let body_str = String::from_utf8_lossy(&req.body).into_owned();
+                            token_reqs.lock().await.push(body_str.clone());
+
+                            if !body_str.contains("grant_type=client_credentials")
+                                || !request_has_client_secret(&req, "cc-client", "cc-secret")
+                            {
+                                let err_body = serde_json::to_vec(&serde_json::json!({
+                                    "error": "invalid_client",
+                                }))
+                                .expect("serialize error");
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "401 Unauthorized",
+                                    &[("Content-Type", "application/json")],
+                                    &err_body,
+                                )
+                                .await;
+                                continue;
+                            }
+
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "access_token": "renewed-cc-token",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            }))
+                            .expect("serialize token response");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.target == "/mcp" {
+                            let auth = req.headers.get("authorization").map(String::as_str);
+                            if auth != Some("Bearer renewed-cc-token") {
+                                let www_auth = format!(
+                                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+                                );
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "401 Unauthorized",
+                                    &[("WWW-Authenticate", &www_auth)],
+                                    b"",
+                                )
+                                .await;
+                                continue;
+                            }
+
+                            if req.method == "GET" {
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "405 Method Not Allowed",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                                continue;
+                            }
+                            if req.method == "DELETE" {
+                                let _ =
+                                    write_http_response(&mut write_half, "200 OK", &[], b"").await;
+                                continue;
+                            }
+
+                            let body_json: serde_json::Value =
+                                serde_json::from_slice(&req.body).expect("valid json-rpc request");
+                            let method = body_json
+                                .get("method")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let id = body_json.get("id").cloned();
+
+                            if id.is_none() {
+                                let _ =
+                                    write_http_response(&mut write_half, "202 Accepted", &[], b"")
+                                        .await;
+                                continue;
+                            }
+
+                            let resp_json = match method {
+                                "server/discover" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "supportedVersions": ["2026-07-28"],
+                                        "capabilities": {"tools": {}},
+                                        "ttlMs": 0,
+                                        "cacheScope": "private",
+                                        "_meta": {
+                                            "io.modelcontextprotocol/serverInfo": {
+                                                "name": "cc_srv",
+                                                "version": "1.0"
+                                            }
+                                        }
+                                    }
+                                }),
+                                "tools/list" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "ping",
+                                            "description": "CC ping",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": {}
+                                            }
+                                        }]
+                                    }
+                                }),
+                                "tools/call" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{"type": "text", "text": "cc-pong"}],
+                                        "isError": false
+                                    }
+                                }),
+                                _ => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": -32601, "message": "Method not found"}
+                                }),
+                            };
+
+                            let payload =
+                                serde_json::to_vec(&resp_json).expect("serialize response");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &payload,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        let _ =
+                            write_http_response(&mut write_half, "404 Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "cc_srv".to_string(),
+            McpServerConfig {
+                transport: McpTransportConfig::StreamableHttp {
+                    url: format!("{base_url}/mcp"),
+                    headers: Default::default(),
+                },
+                timeout_secs: Some(5),
+                oauth: Some(McpOAuthConfig {
+                    client_id: Some("cc-client".to_string()),
+                    client_secret: Some("cc-secret".to_string()),
+                    scopes: vec!["mcp:tools".to_string()],
+                    grant_type: Some("client_credentials".to_string()),
+                }),
+            },
+        );
+
+        let manager =
+            McpManager::connect_all_with_token_dir(&servers, token_dir.path().to_path_buf()).await;
+        assert_eq!(
+            manager.connected_servers(),
+            vec!["cc_srv"],
+            "expired cached client_credentials token must be renewed automatically"
+        );
+
+        let tools = manager.tools();
+        let ping = tools
+            .iter()
+            .find(|t| t.name() == "mcp__cc_srv__ping")
+            .expect("cc ping tool should be registered");
+        let res = ping
+            .execute(serde_json::json!({}))
+            .await
+            .expect("cc ping should succeed");
+        assert!(!res.is_error);
+        assert_eq!(res.content, vec![ContentBlock::Text("cc-pong".to_string())]);
+
+        let updated = FileCredentialStore::new(token_dir.path().to_path_buf(), "cc_srv")
+            .load()
+            .await
+            .expect("load renewed credentials")
+            .expect("renewed credentials should be persisted");
+        assert_eq!(updated.access_token, "renewed-cc-token");
+
+        let reqs = token_requests.lock().await;
+        assert!(
+            reqs.iter()
+                .any(|body| body.contains("grant_type=client_credentials")),
+            "expected client_credentials exchange request, got: {reqs:?}"
+        );
+
+        manager.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_401_refresh_preserves_client_secret_on_cached_token_reload() {
+        let token_dir = tempfile::TempDir::new().expect("create token dir");
+        let seed_store = FileCredentialStore::new(token_dir.path().to_path_buf(), "conf_srv");
+        seed_store
+            .save(&StoredOAuthCredentials {
+                client_id: "confidential-client".to_string(),
+                access_token: "expired-token".to_string(),
+                refresh_token: Some("valid-refresh".to_string()),
+                token_type: "Bearer".to_string(),
+                expires_at: None,
+                scopes: vec!["mcp:tools".to_string()],
+            })
+            .await
+            .expect("seed initial confidential credentials");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp listener");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}");
+        let base_url_clone = base_url.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_url_clone.clone();
+
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+
+                    while let Ok(Some(req)) = read_http_request(&mut reader).await {
+                        if req.method == "GET"
+                            && req
+                                .target
+                                .starts_with("/.well-known/oauth-protected-resource")
+                        {
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "resource": format!("{base}/mcp"),
+                                "authorization_servers": [base],
+                            }))
+                            .expect("serialize protected resource metadata");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.method == "GET"
+                            && (req
+                                .target
+                                .starts_with("/.well-known/oauth-authorization-server")
+                                || req.target.starts_with("/.well-known/openid-configuration"))
+                        {
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "issuer": base,
+                                "authorization_endpoint": format!("{base}/oauth/authorize"),
+                                "token_endpoint": format!("{base}/oauth/token"),
+                                "response_types_supported": ["code"],
+                                "grant_types_supported": ["authorization_code", "refresh_token"],
+                                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                            }))
+                            .expect("serialize authorization server metadata");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.method == "POST" && req.target == "/oauth/token" {
+                            let body_str = String::from_utf8_lossy(&req.body);
+                            if !body_str.contains("refresh_token=valid-refresh")
+                                || !request_has_client_secret(
+                                    &req,
+                                    "confidential-client",
+                                    "super-secret",
+                                )
+                            {
+                                let err_body = serde_json::to_vec(&serde_json::json!({
+                                    "error": "invalid_client",
+                                    "error_description": "client_secret required for refresh",
+                                }))
+                                .expect("serialize error");
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "401 Unauthorized",
+                                    &[("Content-Type", "application/json")],
+                                    &err_body,
+                                )
+                                .await;
+                                continue;
+                            }
+
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "access_token": "fresh-confidential-token",
+                                "token_type": "Bearer",
+                                "refresh_token": "rotated-refresh",
+                                "expires_in": 3600,
+                            }))
+                            .expect("serialize token response");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &body,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if req.target == "/mcp" {
+                            let auth = req.headers.get("authorization").map(String::as_str);
+                            if auth != Some("Bearer fresh-confidential-token") {
+                                let www_auth = format!(
+                                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+                                );
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "401 Unauthorized",
+                                    &[("WWW-Authenticate", &www_auth)],
+                                    b"",
+                                )
+                                .await;
+                                continue;
+                            }
+
+                            if req.method == "GET" {
+                                let _ = write_http_response(
+                                    &mut write_half,
+                                    "405 Method Not Allowed",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                                continue;
+                            }
+                            if req.method == "DELETE" {
+                                let _ =
+                                    write_http_response(&mut write_half, "200 OK", &[], b"").await;
+                                continue;
+                            }
+
+                            let body_json: serde_json::Value =
+                                serde_json::from_slice(&req.body).expect("valid json-rpc request");
+                            let method = body_json
+                                .get("method")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let id = body_json.get("id").cloned();
+
+                            if id.is_none() {
+                                let _ =
+                                    write_http_response(&mut write_half, "202 Accepted", &[], b"")
+                                        .await;
+                                continue;
+                            }
+
+                            let resp_json = match method {
+                                "server/discover" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "supportedVersions": ["2026-07-28"],
+                                        "capabilities": {"tools": {}},
+                                        "ttlMs": 0,
+                                        "cacheScope": "private",
+                                        "_meta": {
+                                            "io.modelcontextprotocol/serverInfo": {
+                                                "name": "conf_srv",
+                                                "version": "1.0"
+                                            }
+                                        }
+                                    }
+                                }),
+                                "tools/list" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "ping",
+                                            "description": "Confidential ping",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": {}
+                                            }
+                                        }]
+                                    }
+                                }),
+                                "tools/call" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{"type": "text", "text": "conf-pong"}],
+                                        "isError": false
+                                    }
+                                }),
+                                _ => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": -32601, "message": "Method not found"}
+                                }),
+                            };
+
+                            let payload =
+                                serde_json::to_vec(&resp_json).expect("serialize response");
+                            let _ = write_http_response(
+                                &mut write_half,
+                                "200 OK",
+                                &[("Content-Type", "application/json")],
+                                &payload,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        let _ =
+                            write_http_response(&mut write_half, "404 Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "conf_srv".to_string(),
+            McpServerConfig {
+                transport: McpTransportConfig::StreamableHttp {
+                    url: format!("{base_url}/mcp"),
+                    headers: Default::default(),
+                },
+                timeout_secs: Some(5),
+                oauth: Some(McpOAuthConfig {
+                    client_id: Some("confidential-client".to_string()),
+                    client_secret: Some("super-secret".to_string()),
+                    scopes: vec!["mcp:tools".to_string()],
+                    grant_type: None,
+                }),
+            },
+        );
+
+        let manager =
+            McpManager::connect_all_with_token_dir(&servers, token_dir.path().to_path_buf()).await;
+        assert_eq!(
+            manager.connected_servers(),
+            vec!["conf_srv"],
+            "confidential client refresh must preserve client_secret when reloading cached tokens"
+        );
+
+        let tools = manager.tools();
+        let ping = tools
+            .iter()
+            .find(|t| t.name() == "mcp__conf_srv__ping")
+            .expect("confidential ping tool should be registered");
+        let res = ping
+            .execute(serde_json::json!({}))
+            .await
+            .expect("confidential ping should succeed");
+        assert!(!res.is_error);
+        assert_eq!(
+            res.content,
+            vec![ContentBlock::Text("conf-pong".to_string())]
+        );
+
+        let updated = FileCredentialStore::new(token_dir.path().to_path_buf(), "conf_srv")
+            .load()
+            .await
+            .expect("load refreshed credentials")
+            .expect("refreshed credentials should be persisted");
+        assert_eq!(updated.access_token, "fresh-confidential-token");
+
+        manager.shutdown().await;
+        server_task.abort();
+    }
 }

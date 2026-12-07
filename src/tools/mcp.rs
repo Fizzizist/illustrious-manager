@@ -394,4 +394,28 @@ mod tests {
             other => panic!("expected ToolError::Execution, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn execute_preserves_underlying_error_cause_chain() {
+        let wrapped = anyhow::anyhow!("invalid params: missing required field 'title'")
+            .context("MCP tool 'create_issue' call failed on server 'github'");
+        let conn = FakeMcpConnection::returning_err("github", wrapped);
+        let tool = McpTool::new(conn, make_spec("create_issue", None, json!({})));
+
+        let err = tool
+            .execute(json!({}))
+            .await
+            .expect_err("connection error must return Err(ToolError::Execution)");
+
+        match err {
+            ToolError::Execution { tool_name, message } => {
+                assert_eq!(tool_name, "mcp__github__create_issue");
+                assert!(
+                    message.contains("invalid params: missing required field 'title'"),
+                    "expected underlying cause chain to be preserved in message, got: {message}"
+                );
+            }
+            other => panic!("expected ToolError::Execution, got {other:?}"),
+        }
+    }
 }
