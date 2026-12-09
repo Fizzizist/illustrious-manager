@@ -15,7 +15,7 @@ pub use task::{TaskRecord, TaskRepo, TaskStatus};
 pub struct SessionRef {
     pub id: String,
     pub path: PathBuf,
-    pub modified: SystemTime,
+    pub created_at: SystemTime,
 }
 
 /// Summary of a session, used for the session picker.
@@ -23,7 +23,7 @@ pub struct SessionRef {
 pub struct SessionSummary {
     pub id: String,
     pub first_user_message: String,
-    pub modified: SystemTime,
+    pub created_at: SystemTime,
 }
 
 pub async fn enumerate_sessions(session_dir: &std::path::Path) -> Result<Vec<SessionRef>> {
@@ -55,23 +55,23 @@ pub async fn enumerate_sessions(session_dir: &std::path::Path) -> Result<Vec<Ses
             None => continue,
         };
 
-        if validate_uuidv7(&file_stem).is_err() {
-            continue;
-        }
-
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let created_at = match parse_uuidv7_created_at(&file_stem) {
+            Ok(ts) => ts,
+            Err(_) => continue,
+        };
 
         refs.push(SessionRef {
             id: file_stem,
             path,
-            modified,
+            created_at,
         });
     }
 
-    refs.sort_by_key(|b| std::cmp::Reverse(b.modified));
+    refs.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     Ok(refs)
 }
@@ -85,7 +85,7 @@ pub async fn hydrate_sessions(refs: &[SessionRef]) -> Vec<SessionSummary> {
         summaries.push(SessionSummary {
             id: r.id.clone(),
             first_user_message,
-            modified: r.modified,
+            created_at: r.created_at,
         });
     }
     summaries
@@ -266,16 +266,28 @@ fn generate_uuidv7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-pub fn validate_uuidv7(id: &str) -> Result<()> {
+fn parse_uuidv7_created_at(id: &str) -> Result<SystemTime> {
     let parsed = uuid::Uuid::parse_str(id).with_context(|| format!("Invalid UUID: '{id}'"))?;
     let version = parsed.get_version();
     match version {
-        Some(uuid::Version::SortRand) | Some(uuid::Version::SortMac) => Ok(()),
+        Some(uuid::Version::SortRand) | Some(uuid::Version::SortMac) => {}
         _ => anyhow::bail!(
             "Session ID must be a valid UUIDv7, got version {:?}",
             version
         ),
     }
+    let created_at = parsed
+        .get_timestamp()
+        .and_then(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+        })
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Ok(created_at)
+}
+
+pub fn validate_uuidv7(id: &str) -> Result<()> {
+    parse_uuidv7_created_at(id).map(|_| ())
 }
 
 #[cfg(test)]
@@ -576,36 +588,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_sessions_orders_by_most_recently_modified_first() {
+    async fn list_sessions_orders_by_created_at_descending_regardless_of_mtime() {
         let dir = TempDir::new().expect("temp dir");
 
-        let session_a = Session::new(None, dir.path().to_path_buf())
+        let older_secs = 1_704_292_200;
+        let newer_secs = 1_704_348_000;
+        let older_id =
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, older_secs, 0))
+                .to_string();
+        let newer_id =
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, newer_secs, 0))
+                .to_string();
+
+        let newer_session = Session::new(Some(newer_id.clone()), dir.path().to_path_buf())
             .await
-            .expect("create a");
-        session_a
+            .expect("create newer");
+        newer_session
             .conversation()
-            .insert_message(&Message::text(Role::User, "first session".to_string()))
+            .insert_message(&Message::text(Role::User, "newer session".to_string()))
             .await
-            .expect("insert a");
+            .expect("insert newer");
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        let session_b = Session::new(None, dir.path().to_path_buf())
+        let older_session = Session::new(Some(older_id.clone()), dir.path().to_path_buf())
             .await
-            .expect("create b");
-        session_b
+            .expect("create older");
+        older_session
             .conversation()
-            .insert_message(&Message::text(Role::User, "second session".to_string()))
+            .insert_message(&Message::text(Role::User, "older session".to_string()))
             .await
-            .expect("insert b");
+            .expect("insert older");
 
         let summaries = list_sessions(dir.path()).await.expect("list sessions");
+        let expected_newer = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(newer_secs);
+        let expected_older = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(older_secs);
+
         assert_eq!(summaries.len(), 2);
-        assert_eq!(
-            summaries[0].id, session_b.id,
-            "most recently modified should be first"
-        );
-        assert_eq!(summaries[1].id, session_a.id);
+        assert_eq!(summaries[0].id, newer_id);
+        assert_eq!(summaries[0].created_at, expected_newer);
+        assert_eq!(summaries[1].id, older_id);
+        assert_eq!(summaries[1].created_at, expected_older);
     }
 
     #[tokio::test]
@@ -1026,5 +1049,74 @@ mod tests {
             }
             _ => panic!("expected ToolResult"),
         }
+    }
+
+    #[tokio::test]
+    async fn enumerate_sessions_populates_created_at_from_session_id() {
+        let dir = TempDir::new().expect("temp dir");
+        let id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            1_704_348_000,
+            500_000_000,
+        ))
+        .to_string();
+
+        Session::new(Some(id.clone()), dir.path().to_path_buf())
+            .await
+            .expect("create");
+
+        let refs = enumerate_sessions(dir.path()).await.expect("enumerate");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].id, id);
+        assert_eq!(
+            refs[0].created_at,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_704_348_000_500)
+        );
+    }
+
+    #[tokio::test]
+    async fn enumerate_sessions_orders_equal_created_at_deterministically() {
+        let secs = 1_704_348_000;
+        let ts = uuid::Timestamp::from_unix(uuid::NoContext, secs, 0);
+        let id_a = uuid::Uuid::new_v7(ts).to_string();
+        let id_b = uuid::Uuid::new_v7(ts).to_string();
+        assert_ne!(id_a, id_b);
+
+        let dir1 = TempDir::new().expect("temp dir 1");
+        Session::new(Some(id_a.clone()), dir1.path().to_path_buf())
+            .await
+            .expect("create a in dir1");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Session::new(Some(id_b.clone()), dir1.path().to_path_buf())
+            .await
+            .expect("create b in dir1");
+
+        let dir2 = TempDir::new().expect("temp dir 2");
+        Session::new(Some(id_b.clone()), dir2.path().to_path_buf())
+            .await
+            .expect("create b in dir2");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Session::new(Some(id_a.clone()), dir2.path().to_path_buf())
+            .await
+            .expect("create a in dir2");
+
+        let refs1 = enumerate_sessions(dir1.path())
+            .await
+            .expect("enumerate dir1");
+        let refs2 = enumerate_sessions(dir2.path())
+            .await
+            .expect("enumerate dir2");
+
+        let expected_created_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert_eq!(refs1.len(), 2);
+        assert_eq!(refs2.len(), 2);
+        assert_eq!(refs1[0].created_at, expected_created_at);
+        assert_eq!(refs1[1].created_at, expected_created_at);
+        assert_eq!(refs2[0].created_at, expected_created_at);
+        assert_eq!(refs2[1].created_at, expected_created_at);
+
+        let ids1: Vec<&str> = refs1.iter().map(|r| r.id.as_str()).collect();
+        let ids2: Vec<&str> = refs2.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids1, ids2);
     }
 }

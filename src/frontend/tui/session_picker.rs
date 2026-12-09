@@ -15,6 +15,7 @@ pub enum SessionPickerRow {
 
 pub struct SessionPicker {
     inner: ListPicker<SessionPickerRow>,
+    utc_offset: Option<i32>,
 }
 
 impl SessionPicker {
@@ -28,7 +29,13 @@ impl SessionPicker {
         }
         Self {
             inner: ListPicker::new(rows),
+            utc_offset: None,
         }
+    }
+
+    pub fn with_utc_offset(mut self, offset_secs: i32) -> Self {
+        self.utc_offset = Some(offset_secs);
+        self
     }
 
     pub fn extend(&mut self, sessions: Vec<SessionSummary>, has_more: bool) {
@@ -73,6 +80,7 @@ impl SessionPicker {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let utc_offset = self.utc_offset;
         self.inner.render(
             frame,
             area,
@@ -90,7 +98,8 @@ impl SessionPicker {
                             truncated
                         }
                     };
-                    ListItem::new(format!("{}  {}", s.id.get(..8).unwrap_or(&s.id), preview))
+                    let ts = crate::timestamp::format_session_timestamp(s.created_at, utc_offset);
+                    ListItem::new(format!("{ts}  {preview}"))
                 }
                 SessionPickerRow::LoadMore => ListItem::new("... (load more sessions)"),
             },
@@ -117,7 +126,7 @@ mod tests {
         SessionSummary {
             id: id.to_string(),
             first_user_message: first_msg.to_string(),
-            modified: SystemTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -347,20 +356,20 @@ mod tests {
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000001".to_string(),
                 first_user_message: "Hello, can you help me write a Rust function?".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000),
             },
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000002".to_string(),
                 first_user_message: "Explain the borrow checker".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_292_200),
             },
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000003".to_string(),
                 first_user_message: "".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_186_300),
             },
         ];
-        let mut picker = SessionPicker::new(sessions, false);
+        let mut picker = SessionPicker::new(sessions, false).with_utc_offset(0);
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
         terminal
@@ -378,15 +387,15 @@ mod tests {
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000001".to_string(),
                 first_user_message: "First session message".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000),
             },
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000002".to_string(),
                 first_user_message: "Second session message".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_292_200),
             },
         ];
-        let mut picker = SessionPicker::new(sessions, false);
+        let mut picker = SessionPicker::new(sessions, false).with_utc_offset(0);
         picker.move_down();
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -405,15 +414,15 @@ mod tests {
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000001".to_string(),
                 first_user_message: "Hello world".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000),
             },
             SessionSummary {
                 id: "01900000-0000-7000-0000-000000000002".to_string(),
                 first_user_message: "Testing pagination".to_string(),
-                modified: SystemTime::UNIX_EPOCH,
+                created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_292_200),
             },
         ];
-        let mut picker = SessionPicker::new(sessions, true);
+        let mut picker = SessionPicker::new(sessions, true).with_utc_offset(0);
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
         terminal
@@ -423,6 +432,41 @@ mod tests {
             })
             .expect("draw");
         insta::assert_snapshot!("session_picker_load_more_sentinel", terminal.backend());
+    }
+
+    #[test]
+    fn render_session_picker_applies_configured_utc_offset() {
+        let sessions = vec![SessionSummary {
+            id: "01900000-0000-7000-0000-000000000001".to_string(),
+            first_user_message: "Offset test".to_string(),
+            created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000),
+        }];
+        let mut picker = SessionPicker::new(sessions, false).with_utc_offset(-7 * 3600);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                picker.render(frame, area);
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("20240103 23:00"),
+            "expected UTC-7 timestamp in buffer:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("20240104 06:00"),
+            "did not expect UTC timestamp in buffer:\n{rendered}"
+        );
     }
 
     #[test]

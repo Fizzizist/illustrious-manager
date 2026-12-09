@@ -2295,7 +2295,7 @@ mod tests {
         let summaries = vec![SessionSummary {
             id: "01900000-0000-7000-0000-000000000001".to_string(),
             first_user_message: "hello".to_string(),
-            modified: SystemTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
         }];
         app.session_picker = Some(crate::frontend::tui::SessionPicker::new(summaries, false));
         app.set_state(AppState::SessionPicker);
@@ -2327,7 +2327,7 @@ mod tests {
         let summaries = vec![SessionSummary {
             id: "01900000-0000-7000-0000-000000000001".to_string(),
             first_user_message: "hello".to_string(),
-            modified: SystemTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
         }];
         let mut picker = crate::frontend::tui::SessionPicker::new(summaries, false);
         let action = picker.handle_key(crossterm::event::KeyEvent::new(
@@ -2530,7 +2530,7 @@ mod tests {
         let summaries = vec![SessionSummary {
             id: "01900000-0000-7000-0000-000000000001".to_string(),
             first_user_message: "hello".to_string(),
-            modified: SystemTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
         }];
         let mut picker = crate::frontend::tui::SessionPicker::new(summaries, false);
         let action = picker.handle_key(crossterm::event::KeyEvent::new(
