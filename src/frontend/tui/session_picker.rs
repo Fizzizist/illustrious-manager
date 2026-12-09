@@ -15,6 +15,7 @@ pub enum SessionPickerRow {
 
 pub struct SessionPicker {
     inner: ListPicker<SessionPickerRow>,
+    utc_offset: Option<i32>,
 }
 
 impl SessionPicker {
@@ -28,7 +29,13 @@ impl SessionPicker {
         }
         Self {
             inner: ListPicker::new(rows),
+            utc_offset: None,
         }
+    }
+
+    pub fn with_utc_offset(mut self, offset_secs: i32) -> Self {
+        self.utc_offset = Some(offset_secs);
+        self
     }
 
     pub fn extend(&mut self, sessions: Vec<SessionSummary>, has_more: bool) {
@@ -73,6 +80,7 @@ impl SessionPicker {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let utc_offset = self.utc_offset;
         self.inner.render(
             frame,
             area,
@@ -90,7 +98,8 @@ impl SessionPicker {
                             truncated
                         }
                     };
-                    ListItem::new(format!("{}  {}", s.id.get(..8).unwrap_or(&s.id), preview))
+                    let ts = crate::timestamp::format_session_timestamp(s.created_at, utc_offset);
+                    ListItem::new(format!("{ts}  {preview}"))
                 }
                 SessionPickerRow::LoadMore => ListItem::new("... (load more sessions)"),
             },

@@ -15,7 +15,7 @@ pub use task::{TaskRecord, TaskRepo, TaskStatus};
 pub struct SessionRef {
     pub id: String,
     pub path: PathBuf,
-    pub modified: SystemTime,
+    pub created_at: SystemTime,
 }
 
 /// Summary of a session, used for the session picker.
@@ -23,7 +23,7 @@ pub struct SessionRef {
 pub struct SessionSummary {
     pub id: String,
     pub first_user_message: String,
-    pub modified: SystemTime,
+    pub created_at: SystemTime,
 }
 
 pub async fn enumerate_sessions(session_dir: &std::path::Path) -> Result<Vec<SessionRef>> {
@@ -55,23 +55,23 @@ pub async fn enumerate_sessions(session_dir: &std::path::Path) -> Result<Vec<Ses
             None => continue,
         };
 
-        if validate_uuidv7(&file_stem).is_err() {
-            continue;
-        }
-
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let created_at = match parse_uuidv7_created_at(&file_stem) {
+            Ok(ts) => ts,
+            Err(_) => continue,
+        };
 
         refs.push(SessionRef {
             id: file_stem,
             path,
-            modified,
+            created_at,
         });
     }
 
-    refs.sort_by_key(|b| std::cmp::Reverse(b.modified));
+    refs.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     Ok(refs)
 }
@@ -85,7 +85,7 @@ pub async fn hydrate_sessions(refs: &[SessionRef]) -> Vec<SessionSummary> {
         summaries.push(SessionSummary {
             id: r.id.clone(),
             first_user_message,
-            modified: r.modified,
+            created_at: r.created_at,
         });
     }
     summaries
@@ -266,16 +266,28 @@ fn generate_uuidv7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-pub fn validate_uuidv7(id: &str) -> Result<()> {
+fn parse_uuidv7_created_at(id: &str) -> Result<SystemTime> {
     let parsed = uuid::Uuid::parse_str(id).with_context(|| format!("Invalid UUID: '{id}'"))?;
     let version = parsed.get_version();
     match version {
-        Some(uuid::Version::SortRand) | Some(uuid::Version::SortMac) => Ok(()),
+        Some(uuid::Version::SortRand) | Some(uuid::Version::SortMac) => {}
         _ => anyhow::bail!(
             "Session ID must be a valid UUIDv7, got version {:?}",
             version
         ),
     }
+    let created_at = parsed
+        .get_timestamp()
+        .and_then(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+        })
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Ok(created_at)
+}
+
+pub fn validate_uuidv7(id: &str) -> Result<()> {
+    parse_uuidv7_created_at(id).map(|_| ())
 }
 
 #[cfg(test)]

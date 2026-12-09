@@ -1,12 +1,16 @@
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
+
+fn resolve_offset(offset_secs: Option<i32>) -> UtcOffset {
+    match offset_secs {
+        Some(secs) => UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC),
+        None => UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+    }
+}
 
 pub fn format_timestamp(unix_secs: f64) -> String {
     let secs = unix_secs as i64;
     let utc_dt = OffsetDateTime::from_unix_timestamp(secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    let local_dt = match time::UtcOffset::current_local_offset() {
-        Ok(local_offset) => utc_dt.to_offset(local_offset),
-        Err(_) => utc_dt,
-    };
+    let local_dt = utc_dt.to_offset(resolve_offset(None));
     format!(
         "[{}{:02}{:02}-{:02}:{:02}]",
         local_dt.year(),
@@ -14,6 +18,26 @@ pub fn format_timestamp(unix_secs: f64) -> String {
         local_dt.day(),
         local_dt.hour(),
         local_dt.minute()
+    )
+}
+
+pub fn format_session_timestamp(time: std::time::SystemTime, offset_secs: Option<i32>) -> String {
+    let unix_secs = match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(0),
+        Err(e) => i64::try_from(e.duration().as_secs())
+            .map(|s| -s)
+            .unwrap_or(0),
+    };
+    let utc_dt =
+        OffsetDateTime::from_unix_timestamp(unix_secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let dt = utc_dt.to_offset(resolve_offset(offset_secs));
+    format!(
+        "{:04}{:02}{:02} {:02}:{:02}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute()
     )
 }
 
