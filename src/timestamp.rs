@@ -142,4 +142,62 @@ mod tests {
             "[00:01]"
         );
     }
+
+    #[test]
+    fn format_session_timestamp_known_utc_time() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000);
+        assert_eq!(format_session_timestamp(time, Some(0)), "20240104 06:00");
+    }
+
+    #[test]
+    fn format_session_timestamp_epoch() {
+        assert_eq!(
+            format_session_timestamp(std::time::SystemTime::UNIX_EPOCH, Some(0)),
+            "19700101 00:00"
+        );
+    }
+
+    #[test]
+    fn format_session_timestamp_negative_offset_crosses_midnight() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000);
+        assert_eq!(
+            format_session_timestamp(time, Some(-7 * 3600)),
+            "20240103 23:00"
+        );
+    }
+
+    #[test]
+    fn format_session_timestamp_positive_offset_crosses_midnight() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_411_000);
+        assert_eq!(
+            format_session_timestamp(time, Some(2 * 3600)),
+            "20240105 01:30"
+        );
+    }
+
+    #[test]
+    fn format_session_timestamp_invalid_offset_falls_back_to_utc() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000);
+        assert_eq!(
+            format_session_timestamp(time, Some(100_000)),
+            "20240104 06:00"
+        );
+        assert_eq!(
+            format_session_timestamp(time, Some(i32::MAX)),
+            "20240104 06:00"
+        );
+    }
+
+    #[test]
+    fn format_session_timestamp_none_offset_matches_expected_shape() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_348_000);
+        let result = format_session_timestamp(time, None);
+        let bytes = result.as_bytes();
+        assert_eq!(bytes.len(), 14, "unexpected length: {result}");
+        assert!(bytes[0..8].iter().all(u8::is_ascii_digit), "{result}");
+        assert_eq!(bytes[8], b' ', "{result}");
+        assert!(bytes[9..11].iter().all(u8::is_ascii_digit), "{result}");
+        assert_eq!(bytes[11], b':', "{result}");
+        assert!(bytes[12..14].iter().all(u8::is_ascii_digit), "{result}");
+    }
 }
