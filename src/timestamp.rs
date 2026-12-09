@@ -1,16 +1,16 @@
 use time::{OffsetDateTime, UtcOffset};
 
-fn resolve_offset(offset_secs: Option<i32>) -> UtcOffset {
+fn resolve_offset(offset_secs: Option<i32>, at: OffsetDateTime) -> UtcOffset {
     match offset_secs {
         Some(secs) => UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC),
-        None => UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+        None => UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC),
     }
 }
 
 pub fn format_timestamp(unix_secs: f64) -> String {
     let secs = unix_secs as i64;
     let utc_dt = OffsetDateTime::from_unix_timestamp(secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    let local_dt = utc_dt.to_offset(resolve_offset(None));
+    let local_dt = utc_dt.to_offset(resolve_offset(None, utc_dt));
     format!(
         "[{}{:02}{:02}-{:02}:{:02}]",
         local_dt.year(),
@@ -30,7 +30,7 @@ pub fn format_session_timestamp(time: std::time::SystemTime, offset_secs: Option
     };
     let utc_dt =
         OffsetDateTime::from_unix_timestamp(unix_secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    let dt = utc_dt.to_offset(resolve_offset(offset_secs));
+    let dt = utc_dt.to_offset(resolve_offset(offset_secs, utc_dt));
     format!(
         "{:04}{:02}{:02} {:02}:{:02}",
         dt.year(),
