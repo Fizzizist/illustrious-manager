@@ -932,7 +932,6 @@ async fn handle_compaction_complete(app: &mut App, agent: &Agent, summary: &str,
                 app.conversation.clear();
                 app.current_response.clear();
                 app.current_thinking.clear();
-                app.scroll_offset = 0;
                 app.reset_for_session_switch();
                 app.load_history(&history);
                 IdleOutcome::Done

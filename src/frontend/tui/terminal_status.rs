@@ -55,16 +55,9 @@ fn sanitize_title(raw: &str) -> Option<String> {
     sanitize_text(raw, MAX_TITLE_BYTES)
 }
 
-fn encode_msg_field(msg: Option<&str>) -> String {
-    match msg.and_then(sanitize_msg) {
-        Some(clean) => format!(":msg={}", STANDARD.encode(clean.as_bytes())),
-        None => String::new(),
-    }
-}
-
-fn encode_title_field(title: Option<&str>) -> String {
-    match title.and_then(sanitize_title) {
-        Some(clean) => format!(":title={}", STANDARD.encode(clean.as_bytes())),
+fn encode_b64_field(key: &str, raw: Option<&str>, max_bytes: usize) -> String {
+    match raw.and_then(|s| sanitize_text(s, max_bytes)) {
+        Some(clean) => format!(":{key}={}", STANDARD.encode(clean.as_bytes())),
         None => String::new(),
     }
 }
@@ -78,27 +71,21 @@ pub fn encode_clear_title() -> String {
 }
 
 pub fn encode_status(status: &TerminalStatus, title: Option<&str>) -> String {
-    let title_field = encode_title_field(title);
-    match status {
-        TerminalStatus::Idle => format!("\x1b]7501;state=idle:app={APP_NAME}{title_field}\x1b\\"),
-        TerminalStatus::Working => {
-            format!("\x1b]7501;state=working:app={APP_NAME}{title_field}\x1b\\")
-        }
-        TerminalStatus::Done => format!("\x1b]7501;state=done:app={APP_NAME}{title_field}\x1b\\"),
+    let (state, kind_field, msg) = match status {
+        TerminalStatus::Idle => ("idle", "", None),
+        TerminalStatus::Working => ("working", "", None),
+        TerminalStatus::Done => ("done", "", None),
         TerminalStatus::Blocked { kind, msg } => {
-            let kind_str = match kind {
-                BlockedKind::Permission => "permission",
+            let kind_field = match kind {
+                BlockedKind::Permission => ":kind=permission",
             };
-            let msg_field = encode_msg_field(msg.as_deref());
-            format!(
-                "\x1b]7501;state=blocked:kind={kind_str}:app={APP_NAME}{msg_field}{title_field}\x1b\\"
-            )
+            ("blocked", kind_field, msg.as_deref())
         }
-        TerminalStatus::Error { msg } => {
-            let msg_field = encode_msg_field(msg.as_deref());
-            format!("\x1b]7501;state=error:app={APP_NAME}{msg_field}{title_field}\x1b\\")
-        }
-    }
+        TerminalStatus::Error { msg } => ("error", "", msg.as_deref()),
+    };
+    let msg_field = encode_b64_field("msg", msg, MAX_MSG_BYTES);
+    let title_field = encode_b64_field("title", title, MAX_TITLE_BYTES);
+    format!("\x1b]7501;state={state}{kind_field}:app={APP_NAME}{msg_field}{title_field}\x1b\\")
 }
 
 pub fn encode_clear() -> String {
