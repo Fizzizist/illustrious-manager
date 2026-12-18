@@ -190,7 +190,7 @@ pub fn log_event(event: &AgentEvent) {
                 );
             });
         }
-        AgentEvent::BashCommandComplete => {}
+        AgentEvent::BashCommandComplete { .. } => {}
     }
 }
 
@@ -390,7 +390,7 @@ impl Logger {
                 current_tokens, threshold
             )
             .map_err(Into::into),
-            AgentEvent::BashCommandComplete => Ok(()),
+            AgentEvent::BashCommandComplete { .. } => Ok(()),
         }
     }
 
