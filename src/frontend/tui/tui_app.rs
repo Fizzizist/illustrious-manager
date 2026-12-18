@@ -3210,7 +3210,12 @@ mod tests {
         app.set_state(AppState::RunningBash);
         app.interrupt_requested = true;
 
-        handle_agent_event(&mut app, AgentEvent::BashCommandComplete, None).expect("handle event");
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: true },
+            None,
+        )
+        .expect("handle event");
 
         assert!(
             !app.interrupt_requested,
@@ -4162,7 +4167,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_status_transitions_to_idle_on_turn_end_events() {
+    fn terminal_status_transitions_on_turn_and_bash_end_events() {
         use crate::frontend::tui::terminal_status::TerminalStatus;
 
         let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
@@ -4174,7 +4179,7 @@ mod tests {
             None,
         )
         .expect("response complete");
-        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+        assert_eq!(app.terminal_status(), TerminalStatus::Done);
 
         app.set_state(AppState::Streaming);
         handle_agent_event(
@@ -4188,9 +4193,245 @@ mod tests {
         assert_eq!(app.terminal_status(), TerminalStatus::Idle);
 
         app.set_state(AppState::RunningBash);
-        handle_agent_event(&mut app, AgentEvent::BashCommandComplete, None)
-            .expect("bash command complete");
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: false },
+            None,
+        )
+        .expect("bash command complete ok");
+        assert_eq!(app.terminal_status(), TerminalStatus::Done);
+
+        app.set_state(AppState::RunningBash);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: true },
+            None,
+        )
+        .expect("bash command complete error");
+        assert_eq!(app.terminal_status(), TerminalStatus::Error { msg: None });
+
+        app.set_state(AppState::RunningBash);
+        assert_eq!(
+            app.application_command(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: true },
+            None,
+        )
+        .expect("bash command complete after esc");
         assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        app.set_state(AppState::RunningBash);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Error("persist failed".to_string()),
+            None,
+        )
+        .expect("error event");
+        let expected_error = TerminalStatus::Error {
+            msg: Some("persist failed".to_string()),
+        };
+        assert_eq!(app.terminal_status(), expected_error);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: false },
+            None,
+        )
+        .expect("late bash command complete ok");
+        assert_eq!(app.terminal_status(), expected_error);
+
+        app.set_state(AppState::RunningBash);
+        handle_agent_event(
+            &mut app,
+            AgentEvent::Error("persist failed".to_string()),
+            None,
+        )
+        .expect("error event 2");
+        handle_agent_event(
+            &mut app,
+            AgentEvent::BashCommandComplete { is_error: true },
+            None,
+        )
+        .expect("late bash command complete error");
+        assert_eq!(app.terminal_status(), expected_error);
+    }
+
+    #[tokio::test]
+    async fn compaction_complete_transitions_terminal_status() {
+        use crate::agent::Agent;
+        use crate::backend::LlmBackend;
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+        use crate::types::*;
+        use async_trait::async_trait;
+        use std::sync::Arc;
+
+        struct StubBackend;
+
+        #[async_trait]
+        impl LlmBackend for StubBackend {
+            async fn send_message(
+                &self,
+                _messages: &[Message],
+                _config: &RequestConfig,
+            ) -> anyhow::Result<BoxStream<anyhow::Result<StreamEvent>>> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session = Arc::new(tokio::sync::Mutex::new(
+            crate::session::Session::new(None, dir.path().to_path_buf())
+                .await
+                .expect("test session"),
+        ));
+        let agent = Arc::new(
+            Agent::new(
+                Box::new(StubBackend),
+                RequestConfig {
+                    model: "test".to_string(),
+                    max_tokens: 1024,
+                    ..Default::default()
+                },
+                session.clone(),
+            )
+            .await,
+        );
+        let mut app = App::new(agent.tools());
+
+        app.set_state(AppState::Compacting);
+        handle_compaction_complete(&mut app, &agent, "compacted", false).await;
+        assert_eq!(app.state, AppState::Input);
+        assert_eq!(app.terminal_status(), TerminalStatus::Done);
+
+        app.set_state(AppState::Compacting);
+        handle_compaction_complete(&mut app, &agent, "compaction failed", true).await;
+        assert_eq!(app.state, AppState::Input);
+        assert_eq!(
+            app.terminal_status(),
+            TerminalStatus::Error {
+                msg: Some("compaction failed".to_string()),
+            }
+        );
+
+        session
+            .lock()
+            .await
+            .conn
+            .execute("DROP TABLE conversation", ())
+            .await
+            .expect("drop conversation table");
+        app.set_state(AppState::Compacting);
+        handle_compaction_complete(&mut app, &agent, "compacted", false).await;
+        assert_eq!(app.state, AppState::Input);
+        match app.terminal_status() {
+            TerminalStatus::Error { msg: Some(ref m) } => {
+                assert!(
+                    m.contains("Failed to reload history after compaction"),
+                    "expected reload failure message, got: {m}"
+                );
+            }
+            other => panic!("expected TerminalStatus::Error with reload failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_status_done_preserved_while_scrolling_and_cleared_on_interaction() {
+        use crate::frontend::tui::terminal_status::TerminalStatus;
+
+        let mut app = app_with_content(10);
+        let enter_done = |app: &mut App| {
+            app.set_state(AppState::Streaming);
+            handle_agent_event(app, AgentEvent::ResponseComplete("done".to_string()), None)
+                .expect("response complete");
+            assert_eq!(app.terminal_status(), TerminalStatus::Done);
+        };
+
+        enter_done(&mut app);
+
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(app.terminal_status(), TerminalStatus::Done);
+
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(
+            app.focus_command(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            KeyDisposition::Consumed
+        );
+        assert_eq!(app.terminal_status(), TerminalStatus::Done);
+
+        app.handle_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        enter_done(&mut app);
+        app.handle_paste("hello");
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        enter_done(&mut app);
+        app.set_state(AppState::SessionPicker);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+        app.set_state(AppState::Input);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        enter_done(&mut app);
+        app.set_state(AppState::Streaming);
+        assert_eq!(app.terminal_status(), TerminalStatus::Working);
+        app.set_state(AppState::Input);
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+
+        enter_done(&mut app);
+        app.reset_for_session_switch();
+        assert_eq!(app.terminal_status(), TerminalStatus::Idle);
+    }
+
+    #[test]
+    fn terminal_title_derives_basename_without_absolute_paths() {
+        let mut app = App::new(std::sync::Arc::new(crate::tools::ToolRegistry::new()));
+
+        app.working_dir = std::path::PathBuf::from("/Users/dev/illustrious-manager");
+        assert_eq!(app.terminal_title(), "im · illustrious-manager");
+
+        app.working_dir = std::path::PathBuf::from("/Users/dev/illustrious-manager/");
+        assert_eq!(app.terminal_title(), "im · illustrious-manager");
+
+        app.working_dir = std::path::PathBuf::from("/");
+        assert_eq!(app.terminal_title(), "im · /");
+
+        app.working_dir = std::path::PathBuf::new();
+        assert_eq!(app.terminal_title(), "im");
+
+        app.working_dir = std::path::PathBuf::from(".");
+        assert_eq!(app.terminal_title(), "im");
     }
 
     #[test]
@@ -4200,7 +4441,11 @@ mod tests {
         let mut reporter = TerminalStatusReporter::with_enabled(true);
         let mut writer = Vec::new();
         reporter
-            .report(&TerminalStatus::Working, &mut writer)
+            .report(
+                &TerminalStatus::Working,
+                Some("im · illustrious-manager"),
+                &mut writer,
+            )
             .expect("report working");
         assert!(reporter.is_active());
 
@@ -4209,7 +4454,11 @@ mod tests {
         assert!(!reporter.is_active());
 
         reporter
-            .report(&TerminalStatus::Working, &mut writer)
+            .report(
+                &TerminalStatus::Working,
+                Some("im · illustrious-manager"),
+                &mut writer,
+            )
             .expect("report working before error exit");
         assert!(reporter.is_active());
 

@@ -1493,7 +1493,7 @@ mod tests {
             match tokio::time::timeout(std::time::Duration::from_millis(200), event_rx.recv()).await
             {
                 Ok(Some(event)) => {
-                    if matches!(event, AgentEvent::BashCommandComplete) {
+                    if matches!(event, AgentEvent::BashCommandComplete { is_error: true }) {
                         handle_agent_event(&mut app, event, None).expect("handle");
                         got_complete = true;
                         break;
@@ -1609,6 +1609,78 @@ mod tests {
             ),
             "terminal status should preserve the persistence error, got: {:?}",
             app.terminal_status()
+        );
+    }
+
+    async fn run_bash_and_collect_events(command: &str) -> Vec<AgentEvent> {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_inner = crate::session::Session::new(None, dir.path().to_path_buf())
+            .await
+            .expect("session");
+        let session = std::sync::Arc::new(tokio::sync::Mutex::new(session_inner));
+        let agent = Arc::new(
+            crate::agent::Agent::new(
+                Box::new(FakeBackend),
+                crate::types::RequestConfig {
+                    model: "test".to_string(),
+                    max_tokens: 1024,
+                    ..Default::default()
+                },
+                session,
+            )
+            .await,
+        );
+        let config = make_config();
+        let tools = Arc::new(crate::tools::ToolRegistry::new());
+        let mut app = App::new(Arc::clone(&tools));
+        let cmd = BashCommand;
+        let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(100);
+        let mut ctx = CommandContext {
+            app: &mut app,
+            agent,
+            config: &config,
+            event_tx: &event_tx,
+            backend_factory: make_factory(),
+        };
+
+        let result = cmd.execute(command, &mut ctx).await.expect("execute");
+        assert_eq!(result, DispatchResult::Handled);
+        drop(ctx);
+        drop(event_tx);
+
+        let mut events = Vec::new();
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                events.push(event);
+            }
+        })
+        .await;
+        assert!(
+            drain.is_ok(),
+            "bash task should finish and close event channel"
+        );
+        events
+    }
+
+    #[tokio::test]
+    async fn bash_command_emits_complete_with_is_error_false_on_exit_zero() {
+        let events = run_bash_and_collect_events("true").await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::BashCommandComplete { is_error: false })),
+            "expected BashCommandComplete {{ is_error: false }}, got: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_command_emits_complete_with_is_error_true_on_nonzero_exit() {
+        let events = run_bash_and_collect_events("exit 1").await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::BashCommandComplete { is_error: true })),
+            "expected BashCommandComplete {{ is_error: true }}, got: {events:?}"
         );
     }
 
