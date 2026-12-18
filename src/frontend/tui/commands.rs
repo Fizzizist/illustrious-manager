@@ -382,7 +382,9 @@ impl BashStateGuard {
 impl Drop for BashStateGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            let _ = self.event_tx.try_send(AgentEvent::BashCommandComplete);
+            let _ = self
+                .event_tx
+                .try_send(AgentEvent::BashCommandComplete { is_error: true });
         }
     }
 }
@@ -473,7 +475,9 @@ impl SlashCommand for BashCommand {
                     .await;
 
                 guard.disarm();
-                let _ = event_tx.send(AgentEvent::BashCommandComplete).await;
+                let _ = event_tx
+                    .send(AgentEvent::BashCommandComplete { is_error })
+                    .await;
             });
 
             Ok(DispatchResult::Handled)

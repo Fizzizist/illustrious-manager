@@ -4,6 +4,7 @@ use std::io;
 
 const APP_NAME: &str = "illustrious-manager";
 const MAX_MSG_BYTES: usize = 2048;
+const MAX_TITLE_BYTES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockedKind {
@@ -14,6 +15,7 @@ pub enum BlockedKind {
 pub enum TerminalStatus {
     Idle,
     Working,
+    Done,
     Blocked {
         kind: BlockedKind,
         msg: Option<String>,
@@ -23,14 +25,14 @@ pub enum TerminalStatus {
     },
 }
 
-pub fn sanitize_msg(raw: &str) -> Option<String> {
+fn sanitize_text(raw: &str, max_bytes: usize) -> Option<String> {
     let mapped: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let mut collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() > MAX_MSG_BYTES {
-        let mut end = MAX_MSG_BYTES;
+    if collapsed.len() > max_bytes {
+        let mut end = max_bytes;
         while !collapsed.is_char_boundary(end) {
             end -= 1;
         }
@@ -45,6 +47,14 @@ pub fn sanitize_msg(raw: &str) -> Option<String> {
     }
 }
 
+pub fn sanitize_msg(raw: &str) -> Option<String> {
+    sanitize_text(raw, MAX_MSG_BYTES)
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    sanitize_text(raw, MAX_TITLE_BYTES)
+}
+
 fn encode_msg_field(msg: Option<&str>) -> String {
     match msg.and_then(sanitize_msg) {
         Some(clean) => format!(":msg={}", STANDARD.encode(clean.as_bytes())),
@@ -52,20 +62,41 @@ fn encode_msg_field(msg: Option<&str>) -> String {
     }
 }
 
-pub fn encode_status(status: &TerminalStatus) -> String {
+fn encode_title_field(title: Option<&str>) -> String {
+    match title.and_then(sanitize_title) {
+        Some(clean) => format!(":title={}", STANDARD.encode(clean.as_bytes())),
+        None => String::new(),
+    }
+}
+
+pub fn encode_title(title: &str) -> Option<String> {
+    sanitize_title(title).map(|clean| format!("\x1b]0;{clean}\x1b\\"))
+}
+
+pub fn encode_clear_title() -> String {
+    "\x1b]0;\x1b\\".to_string()
+}
+
+pub fn encode_status(status: &TerminalStatus, title: Option<&str>) -> String {
+    let title_field = encode_title_field(title);
     match status {
-        TerminalStatus::Idle => format!("\x1b]7501;state=idle:app={APP_NAME}\x1b\\"),
-        TerminalStatus::Working => format!("\x1b]7501;state=working:app={APP_NAME}\x1b\\"),
+        TerminalStatus::Idle => format!("\x1b]7501;state=idle:app={APP_NAME}{title_field}\x1b\\"),
+        TerminalStatus::Working => {
+            format!("\x1b]7501;state=working:app={APP_NAME}{title_field}\x1b\\")
+        }
+        TerminalStatus::Done => format!("\x1b]7501;state=done:app={APP_NAME}{title_field}\x1b\\"),
         TerminalStatus::Blocked { kind, msg } => {
             let kind_str = match kind {
                 BlockedKind::Permission => "permission",
             };
             let msg_field = encode_msg_field(msg.as_deref());
-            format!("\x1b]7501;state=blocked:kind={kind_str}:app={APP_NAME}{msg_field}\x1b\\")
+            format!(
+                "\x1b]7501;state=blocked:kind={kind_str}:app={APP_NAME}{msg_field}{title_field}\x1b\\"
+            )
         }
         TerminalStatus::Error { msg } => {
             let msg_field = encode_msg_field(msg.as_deref());
-            format!("\x1b]7501;state=error:app={APP_NAME}{msg_field}\x1b\\")
+            format!("\x1b]7501;state=error:app={APP_NAME}{msg_field}{title_field}\x1b\\")
         }
     }
 }
@@ -81,6 +112,7 @@ pub fn is_supported_term(term: Option<&str>) -> bool {
 pub struct TerminalStatusReporter {
     enabled: bool,
     last_sent: Option<TerminalStatus>,
+    last_title: Option<String>,
 }
 
 impl TerminalStatusReporter {
@@ -93,36 +125,59 @@ impl TerminalStatusReporter {
         Self {
             enabled,
             last_sent: None,
+            last_title: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.last_sent.is_some()
+        self.last_sent.is_some() || self.last_title.is_some()
     }
 
     pub fn report(
         &mut self,
         status: &TerminalStatus,
+        title: Option<&str>,
         writer: &mut impl io::Write,
     ) -> io::Result<()> {
-        if !self.enabled || self.last_sent.as_ref() == Some(status) {
+        if !self.enabled {
             return Ok(());
         }
-        let seq = encode_status(status);
-        writer.write_all(seq.as_bytes())?;
+        let clean_title = title.and_then(sanitize_title);
+        let status_changed = self.last_sent.as_ref() != Some(status);
+        let title_changed = self.last_title != clean_title;
+        if !status_changed && !title_changed {
+            return Ok(());
+        }
+        let mut out = String::new();
+        if title_changed {
+            match &clean_title {
+                Some(t) => out.push_str(&format!("\x1b]0;{t}\x1b\\")),
+                None => out.push_str(&encode_clear_title()),
+            }
+        }
+        out.push_str(&encode_status(status, clean_title.as_deref()));
+        writer.write_all(out.as_bytes())?;
         writer.flush()?;
         self.last_sent = Some(status.clone());
+        self.last_title = clean_title;
         Ok(())
     }
 
     pub fn clear(&mut self, writer: &mut impl io::Write) -> io::Result<()> {
-        if !self.enabled || self.last_sent.is_none() {
+        if !self.enabled || !self.is_active() {
             return Ok(());
         }
-        let seq = encode_clear();
-        writer.write_all(seq.as_bytes())?;
+        let mut out = String::new();
+        if self.last_sent.is_some() {
+            out.push_str(&encode_clear());
+        }
+        if self.last_title.is_some() {
+            out.push_str(&encode_clear_title());
+        }
+        writer.write_all(out.as_bytes())?;
         writer.flush()?;
         self.last_sent = None;
+        self.last_title = None;
         Ok(())
     }
 }

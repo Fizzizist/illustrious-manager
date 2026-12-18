@@ -63,6 +63,12 @@ pub enum KeyDisposition {
     PassThrough,
 }
 
+enum IdleOutcome {
+    None,
+    Done,
+    Error(Option<String>),
+}
+
 pub struct App {
     pub input: InputArea,
     pub conversation: Vec<ConversationEntry>,
@@ -94,7 +100,7 @@ pub struct App {
     focus: AppFocus,
     completion_generation: u64,
     completion_worker: Option<CompletionWorker>,
-    terminal_error: Option<String>,
+    terminal_outcome: IdleOutcome,
 }
 
 impl App {
@@ -123,7 +129,7 @@ impl App {
         self.pending_g = false;
         self.pending_w = false;
         self.interrupt_requested = false;
-        self.terminal_error = None;
+        self.terminal_outcome = IdleOutcome::None;
         self.activity_start = match &self.state {
             AppState::Streaming | AppState::RunningBash | AppState::Compacting => {
                 Some(std::time::Instant::now())
@@ -179,7 +185,7 @@ impl App {
 
     pub fn handle_input_key(&mut self, key: KeyEvent) {
         if self.input.input(key) {
-            self.terminal_error = None;
+            self.terminal_outcome = IdleOutcome::None;
             self.refresh_completion();
         }
     }
@@ -188,17 +194,30 @@ impl App {
         if matches!(self.state, AppState::Input) {
             self.input.insert_paste(text);
             self.refresh_completion();
-            self.terminal_error = None;
+            self.terminal_outcome = IdleOutcome::None;
+        }
+    }
+
+    pub fn terminal_title(&self) -> String {
+        if let Some(name) = self.working_dir.file_name() {
+            let name = name.to_string_lossy();
+            if !name.is_empty() {
+                return format!("im · {name}");
+            }
+        }
+        if self.working_dir.has_root() && self.working_dir.parent().is_none() {
+            "im · /".to_string()
+        } else {
+            "im".to_string()
         }
     }
 
     pub fn terminal_status(&self) -> TerminalStatus {
         match &self.state {
-            AppState::Input => match &self.terminal_error {
-                Some(msg) => TerminalStatus::Error {
-                    msg: Some(msg.clone()),
-                },
-                None => TerminalStatus::Idle,
+            AppState::Input => match &self.terminal_outcome {
+                IdleOutcome::None => TerminalStatus::Idle,
+                IdleOutcome::Done => TerminalStatus::Done,
+                IdleOutcome::Error(msg) => TerminalStatus::Error { msg: msg.clone() },
             },
             AppState::SessionPicker | AppState::TasksPicker => TerminalStatus::Idle,
             AppState::Streaming | AppState::Compacting | AppState::RunningBash => {
@@ -243,7 +262,7 @@ impl App {
             focus: AppFocus::Input,
             completion_generation: 0,
             completion_worker: None,
-            terminal_error: None,
+            terminal_outcome: IdleOutcome::None,
         }
     }
 
@@ -595,7 +614,7 @@ impl App {
         self.pending_g = false;
         self.pending_w = false;
         self.activity_start = None;
-        self.terminal_error = None;
+        self.terminal_outcome = IdleOutcome::None;
     }
 }
 
@@ -749,6 +768,7 @@ pub fn handle_agent_event(
                 app.streaming_timestamp.clone(),
             ));
             finish_turn_reset(app);
+            app.terminal_outcome = IdleOutcome::Done;
         }
         AgentEvent::Error(msg) => {
             app.conversation.push(ConversationEntry::new(
@@ -757,7 +777,7 @@ pub fn handle_agent_event(
                 crate::timestamp::format_now_timestamp(),
             ));
             finish_turn_reset(app);
-            app.terminal_error = Some(msg);
+            app.terminal_outcome = IdleOutcome::Error(Some(msg));
         }
         AgentEvent::Retrying(msg) => {
             app.conversation.push(ConversationEntry::new(
@@ -878,15 +898,60 @@ pub fn handle_agent_event(
         // CompactionComplete is handled in run_app where we have access to the Agent.
         // It must not reach this match arm.
         AgentEvent::CompactionComplete { .. } => {}
-        AgentEvent::BashCommandComplete => {
+        AgentEvent::BashCommandComplete { is_error } => {
             if matches!(app.state, AppState::RunningBash) {
+                let was_interrupted = app.interrupt_requested;
                 app.cancel_token = None;
                 app.set_state(AppState::Input);
                 app.scroll_offset = 0;
+                if !was_interrupted {
+                    app.terminal_outcome = if is_error {
+                        IdleOutcome::Error(None)
+                    } else {
+                        IdleOutcome::Done
+                    };
+                }
             }
         }
     }
     Ok(())
+}
+
+async fn handle_compaction_complete(app: &mut App, agent: &Agent, summary: &str, is_error: bool) {
+    let outcome = if is_error {
+        agent.reset_auto_compact_flag();
+        app.conversation.push(ConversationEntry::new(
+            ConversationRole::Error,
+            summary.to_string(),
+            crate::timestamp::format_now_timestamp(),
+        ));
+        IdleOutcome::Error(Some(summary.to_string()))
+    } else {
+        match agent.session_history().await {
+            Ok(history) => {
+                app.conversation.clear();
+                app.current_response.clear();
+                app.current_thinking.clear();
+                app.scroll_offset = 0;
+                app.reset_for_session_switch();
+                app.load_history(&history);
+                IdleOutcome::Done
+            }
+            Err(e) => {
+                let msg = format!("Failed to reload history after compaction: {e}");
+                app.conversation.push(ConversationEntry::new(
+                    ConversationRole::Error,
+                    msg.clone(),
+                    crate::timestamp::format_now_timestamp(),
+                ));
+                IdleOutcome::Error(Some(msg))
+            }
+        }
+    };
+    app.set_state(AppState::Input);
+    app.scroll_offset = 0;
+    app.compaction_task = None;
+    app.terminal_outcome = outcome;
 }
 
 fn finalize_terminal_status<W: io::Write>(
@@ -988,7 +1053,8 @@ async fn run_app(
 
     loop {
         app.viewport_height = terminal.size()?.height.saturating_sub(5);
-        reporter.report(&app.terminal_status(), terminal.backend_mut())?;
+        let title = app.terminal_title();
+        reporter.report(&app.terminal_status(), Some(&title), terminal.backend_mut())?;
         terminal.draw(|frame| render_app(&mut app, frame))?;
         tokio::select! {
             Some(agent_event) = event_rx.recv() => {
@@ -997,39 +1063,7 @@ async fn run_app(
                     None => continue,
                 };
                 if let AgentEvent::CompactionComplete { summary, is_error } = &agent_event {
-                    if *is_error {
-                        agent.reset_auto_compact_flag();
-                        app.conversation.push(ConversationEntry::new(
-                            ConversationRole::Error,
-                            summary.clone(),
-                            crate::timestamp::format_now_timestamp(),
-                        ));
-                    } else {
-                        // Rebuild conversation from compacted history
-                        match agent.session_history().await {
-                            Ok(history) => {
-                                app.conversation.clear();
-                                app.current_response.clear();
-                                app.current_thinking.clear();
-                                app.scroll_offset = 0;
-                                app.reset_for_session_switch();
-                                app.load_history(&history);
-                            }
-                            Err(e) => {
-                                app.conversation.push(ConversationEntry::new(
-                                    ConversationRole::Error,
-                                    format!("Failed to reload history after compaction: {e}"),
-                                    crate::timestamp::format_now_timestamp(),
-                                ));
-                            }
-                        }
-                    }
-                    app.set_state(AppState::Input);
-                    app.scroll_offset = 0;
-                    app.compaction_task = None;
-                    if *is_error {
-                        app.terminal_error = Some(summary.clone());
-                    }
+                    handle_compaction_complete(&mut app, &agent, summary, *is_error).await;
                 } else if let AgentEvent::AutoCompactTriggered { current_tokens, threshold } = &agent_event {
                     app.conversation.push(ConversationEntry::new(
                         ConversationRole::Info,
