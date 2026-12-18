@@ -9,5 +9,5 @@ An experimental TUI agent application, written in Rust
 You'll need `cargo` installed.
 
 ```sh
-cargo install --git https://github.com/Fizzizist/illustrious-manager.git
+cargo install --git https://github.com/Fizzizist/illustrious-manager.git --bins --locked
 ```
